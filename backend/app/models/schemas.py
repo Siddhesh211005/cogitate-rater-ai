@@ -1,0 +1,146 @@
+"""
+Pydantic models for rater schemas, inputs, and outputs.
+Defines the canonical JSON API schema that bridges Excel raters to the dynamic UI.
+"""
+
+from __future__ import annotations
+
+from enum import Enum
+from typing import Any, Optional
+
+from pydantic import BaseModel, Field
+
+
+# ---------------------------------------------------------------------------
+# Enums
+# ---------------------------------------------------------------------------
+
+class FieldType(str, Enum):
+    TEXT = "text"
+    NUMBER = "number"
+    SELECT = "select"
+    DATE = "date"
+    BOOLEAN = "boolean"
+
+
+class SheetRole(str, Enum):
+    INPUT = "input"
+    LOOKUP = "lookup"
+    CALCULATION = "calculation"
+    OUTPUT = "output"
+    UNKNOWN = "unknown"
+
+
+# ---------------------------------------------------------------------------
+# Schema pieces
+# ---------------------------------------------------------------------------
+
+class ValidationRule(BaseModel):
+    min_value: Optional[float] = None
+    max_value: Optional[float] = None
+    required: bool = True
+    pattern: Optional[str] = None
+
+
+class FieldOption(BaseModel):
+    label: str
+    value: Any
+
+
+class RaterField(BaseModel):
+    """One input or output field extracted from a rater workbook."""
+    name: str = Field(..., description="Machine-readable key (derived from named range or label)")
+    label: str = Field(..., description="Human-readable label shown in UI")
+    field_type: FieldType = Field(default=FieldType.TEXT)
+    default_value: Any = None
+    options: list[FieldOption] = Field(default_factory=list, description="For SELECT fields")
+    validation: Optional[ValidationRule] = None
+    sheet: str = Field(default="", description="Source sheet name")
+    cell_ref: str = Field(default="", description="Cell reference e.g. E6")
+    is_output: bool = False
+    formula: Optional[str] = None
+    group: str = Field(default="General", description="Logical grouping for UI sections")
+    order: int = 0
+    impacts_output: bool = Field(default=True, description="Whether this input field affects calculation outputs")
+
+
+class LookupTable(BaseModel):
+    """A rate/lookup table extracted from the workbook."""
+    name: str
+    sheet: str
+    columns: list[str]
+    rows: list[dict[str, Any]]
+    cell_range: str = ""
+
+
+class SheetInfo(BaseModel):
+    sheet_name: str
+    role: SheetRole = SheetRole.UNKNOWN
+    row_count: int = 0
+    col_count: int = 0
+    description: str = ""
+
+
+class FormulaMapping(BaseModel):
+    """Maps an output cell to its Excel formula and the input cells it depends on."""
+    output_name: str
+    cell_ref: str
+    formula: str
+    depends_on: list[str] = Field(default_factory=list)
+
+
+class LLMFieldClassification(BaseModel):
+    """LLM-generated classification for a single input field."""
+    field_name: str
+    impacts_premium: bool = True
+    confidence: float = Field(default=0.5, ge=0.0, le=1.0)
+    reasoning: str = ""
+    suggested_group: str = ""
+
+
+class LLMAnalysisResult(BaseModel):
+    """Stored result of the one-time LLM analysis at upload."""
+    field_classifications: list[LLMFieldClassification] = Field(default_factory=list)
+    premium_logic_summary: dict[str, Any] = Field(default_factory=dict)
+    dependency_graph: dict[str, Any] = Field(default_factory=dict)
+    llm_provider: str = ""
+    analyzed: bool = False
+
+
+class RaterSchema(BaseModel):
+    """
+    The canonical JSON API schema for a parsed rater workbook.
+    This is the single source of truth that drives both the dynamic UI
+    and the premium calculation engine.
+    """
+    rater_name: str
+    file_name: str
+    version: str = "1.0.0"
+    sheets: list[SheetInfo] = Field(default_factory=list)
+    input_fields: list[RaterField] = Field(default_factory=list)
+    output_fields: list[RaterField] = Field(default_factory=list)
+    lookup_tables: list[LookupTable] = Field(default_factory=list)
+    formula_mappings: list[FormulaMapping] = Field(default_factory=list)
+    llm_analysis: Optional[LLMAnalysisResult] = Field(default=None, description="One-time LLM analysis result from upload")
+
+
+class CalculationRequest(BaseModel):
+    """Request payload: user inputs to calculate premiums."""
+    rater_id: str
+    inputs: dict[str, Any]
+
+
+class CalculationResult(BaseModel):
+    """Response payload: computed premium outputs."""
+    rater_id: str
+    outputs: dict[str, Any]
+    warnings: list[str] = Field(default_factory=list)
+    refer: bool = False
+
+
+class UploadResponse(BaseModel):
+    model_config = {"populate_by_name": True}
+
+    rater_id: str
+    rater_name: str
+    rater_schema: RaterSchema = Field(alias="schema")
