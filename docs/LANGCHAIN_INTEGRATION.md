@@ -7,7 +7,12 @@
 > time** to extract accurate formulas, logic, and input fields. After that, all
 > runtime calculation and dynamic input/output handling uses plain deterministic
 > API calls with zero LLM involvement.
-
+**Implementation status (March 2026)**: Both LLM layers are fully implemented
+and merged. Layer 1 (`llm_analyzer.py`) runs field classification. Layer 2
+(`llm_chain.py`) runs the 3-step chain: output classification → dependency
+graph → formula translation. Both run in a background thread after upload.
+Runtime execution of translated formulas uses `formula_runtime.py` (AST-safe,
+no `eval`/`exec`).
 ---
 
 ## 1. Current System Flow (BEFORE LangChain)
@@ -73,13 +78,13 @@ The `CalculationEngine` already handles runtime input → output. The
 weakness is in the **extraction** step — knowing WHICH cells matter,
 WHICH fields affect premium, and HOW they connect.
 
-### New Flow
+### Implemented Flow
 
 ```
 Excel Upload
     │
     ▼
-Phase 1: ExcelRaterParser (openpyxl) ← UNCHANGED — mechanical extraction
+Phase 1: ExcelRaterParser (openpyxl)  — mechanical extraction
     │  Produces raw data:
     │  - All named ranges with values & formulas
     │  - All label/value cell pairs from input sheets
@@ -87,7 +92,18 @@ Phase 1: ExcelRaterParser (openpyxl) ← UNCHANGED — mechanical extraction
     │  - All formulas from output sheets
     │
     ▼
-Phase 2: LLM-Powered Analyzer        ← NEW — ONE-TIME at upload
+Phase 2: SchemaGenerator (heuristic enrichment)
+    │  - Options from lookup tables
+    │  - Yes/No field detection
+    │  - Group assignment, impact analysis
+    │
+    ▼
+Return { rater_id, schema } immediately  ← FAST RESPONSE
+
+    [Background thread]
+    │
+    ▼
+Phase 3: Layer 1 — LLMSchemaAnalyzer   — ONE-TIME at upload
     │  Receives the raw parsed data (NOT the Excel file directly)
     │  
     │  ┌─────────────────────────────────────────────────────┐
@@ -106,12 +122,14 @@ Phase 2: LLM-Powered Analyzer        ← NEW — ONE-TIME at upload
     │  ✅ Confidence scores for each classification
     │
     ▼
-Phase 3: SchemaGenerator (enrichment) ← ENHANCED — merges LLM results
-    │  Existing heuristics PLUS LLM classifications
-    │  LLM results override heuristics when confidence > threshold
+Phase 4: Layer 2 — LLM Chain (if CHAIN_ENABLED)
+    │  Step 1: Classify outputs as final/intermediate/display
+    │  Step 2: Build input → output dependency graph
+    │  Step 3: Translate unsupported formulas to Python expressions
+    │          (validated against workbook defaults, stored in calculation_metadata.json)
     │
     ▼
-RaterSchema JSON                      ← Stored to disk (BETTER QUALITY)
+RaterSchema JSON + calculation_metadata.json  ← Stored to disk (enriched)
     │
     ▼
 ═══════════════════════════════════════════════════════════════════
@@ -119,13 +137,15 @@ RaterSchema JSON                      ← Stored to disk (BETTER QUALITY)
 ═══════════════════════════════════════════════════════════════════
     │
     ▼
-Frontend renders Dynamic Form         ← Same as today
+Frontend renders Dynamic Form
     │
     ▼ (user changes inputs)
-CalculationEngine (formulas lib)      ← Same as today — deterministic
+CalculationEngine (formulas lib) → Python VLOOKUP fallback
+    → LLM-translated formula fallback (formula_runtime.py, AST-safe)
+    → Cached value fallback
     │
     ▼
-Premium Outputs                       ← Same as today
+Premium Outputs
 ```
 
 ---
@@ -220,29 +240,43 @@ returns **structured JSON**. It never sees the raw Excel binary.
 }
 ```
 
-### 3.3 How LLM Results Are Merged
+### 3.3 How LLM Results Are Applied
+
+The upload router separates fast heuristic parsing (synchronous, returned immediately)
+from LLM enrichment (background thread, non-blocking):
 
 ```python
-# In SchemaGenerator.generate():
+# In routers/upload.py — actual implementation:
 
-def generate(self, file_path):
-    parser = ExcelRaterParser(file_path)
-    schema = parser.extract()
+@router.post("/upload")
+async def upload_rater(file):
+    # Fast path — heuristics only, returned immediately
+    schema = generator.generate(wb_path, use_llm=False)
+    store.save_schema(rater_id, schema)
+    
+    # Background: LLM enrichment + model preload (non-blocking)
+    def _background_work():
+        generator.run_llm_enrichment(schema, wb_path)
+        store.save_schema(rater_id, schema)   # re-save enriched
+        engine.load_model(rater_id, wb_path)
+    threading.Thread(target=_background_work, daemon=True).start()
+    
+    return UploadResponse(rater_id=rater_id, rater_name=..., rater_schema=schema)
 
-    # Existing enrichment (always runs):
-    self._enrich_options(schema)
-    self._apply_boundary_conditions(schema)
-    self._ensure_yes_no_selects(schema)
-    self._enrich_groups(schema)
-    self._mark_impacts_output(schema)
+# In SchemaGenerator.run_llm_enrichment():
 
-    # NEW — LLM enrichment (runs once, results stored):
-    if llm_available():
-        llm_results = llm_analyzer.analyze_schema(schema)
+def run_llm_enrichment(self, schema, wb_path):
+    # Layer 1 — single structured LLM call
+    if LLM_ENABLED:
+        llm_results = llm_analyzer.analyze(schema)
         self._merge_llm_results(schema, llm_results)
-        # LLM overrides heuristics only when confidence > 0.8
+        # LLM overrides heuristics only when confidence ≥ 0.8
 
-    return schema
+    # Layer 2 — 3-step LLM chain
+    if CHAIN_ENABLED:
+        chain_result = llm_chain.run(schema, wb_path)
+        metadata = _build_calculation_metadata(chain_result)
+        _save_calculation_metadata(rater_id, metadata)
 ```
 
 **Critical**: If the LLM is unavailable (no API key, network error, etc.),
@@ -344,33 +378,42 @@ POST /api/upload
     │
     ├─► RaterStore.save_rater()           — save .xlsx to disk
     │
-    ├─► ExcelRaterParser.extract()        — openpyxl extraction (UNCHANGED)
+    ├─► ExcelRaterParser.extract()        — openpyxl extraction (fast, heuristic)
     │     → raw RaterSchema with fields, formulas, lookups
     │
-    ├─► LLMSchemaAnalyzer.analyze()       — ONE LLM call (NEW)
+    ├─► SchemaGenerator.generate(use_llm=False)  — heuristic enrichment
+    │
+    ├─► RaterStore.save_schema()          — persist initial schema
+    │
+    └─► Return { rater_id, rater_name, schema }   ← FAST RESPONSE HERE
+
+    [Background thread — non-blocking]
+    │
+    ├─► Layer 1: LLMSchemaAnalyzer.analyze()   — ONE LLM call
     │     │
     │     ├─ InputGuardrail.sanitize()    — strip to structured summary
     │     ├─ LLM call (structured output) — classify fields, trace logic
     │     ├─ OutputGuardrail.validate()   — verify against raw schema
-    │     └─ Return validated results
+    │     └─ Merge into schema (confidence ≥ 0.8 only)
     │
-    ├─► SchemaGenerator.generate()        — heuristic enrichment (UNCHANGED)
-    │     + merge_llm_results()           — overlay LLM data where confident
+    ├─► Layer 2: LLMChain.run() (if CHAIN_ENABLED)
+    │     │
+    │     ├─ Step 1: classify outputs → final/intermediate/display
+    │     ├─ Step 2: build input→output dependency graph
+    │     ├─ Step 3: translate unsupported formulas to Python
+    │     └─ Save → calculation_metadata.json
     │
     ├─► RaterStore.save_schema()          — persist enriched schema
     │
-    └─► CalculationEngine.load_model()    — pre-load formulas model
-         │
-         ▼
-    Upload response with enriched schema
-    │
-    ▼
+    └─► CalculationEngine.load_model()    — precompile Excel model
+
 ═══════════════════════════════════════════════════════════════
     ALL SUBSEQUENT REQUESTS — NO LLM, PLAIN API CALLS:
 ═══════════════════════════════════════════════════════════════
     │
     ├─► GET  /api/schema/{id}           — return stored schema
     ├─► POST /api/calculate             — deterministic formula eval
+    │         formulas library → if fails → formula_runtime.py (translated Python)
     └─► POST /api/calculate/defaults    — deterministic defaults
 ```
 
@@ -417,15 +460,48 @@ existing runtime systems automatically work better:
 ```
 backend/app/
 ├── services/
-│   ├── llm_analyzer.py           # LLM-powered schema analysis (parse-time)
+│   ├── llm_analyzer.py           # Layer 1: LLM-powered schema analysis (parse-time)
+│   ├── llm_chain.py              # Layer 2: 3-step LLM chain (output classification → dependency graph → formula translation)
+│   ├── formula_runtime.py        # AST-safe Python executor for LLM-translated formulas
 │   └── guardrails.py             # Input/output validation for LLM calls
-├── config.py                     # + LLM_PROVIDER, LLM_API_KEY settings
+├── config.py                     # + LLM_PROVIDER, LLM_API_KEY, CHAIN_ENABLED, FORMULA_TRANSLATION_MIN_CONFIDENCE, VALIDATION_TOLERANCE, HEAVY_SHEET_FORMULA_THRESHOLD
 └── models/
-    └── schemas.py                # + LLMAnalysisResult model
+    └── schemas.py                # + LLMAnalysisResult, OutputClassification, FormulaTranslation, DependencyInfo, ChainResult, CalculationMetadata, OutputFieldMeta
 ```
 
-**That's it.** No new routers, no new endpoints, no agent framework.
-The LLM call is embedded inside the existing upload pipeline.
+**Per-rater storage** (in `backend/data/raters/<uuid>/`):
+- `schema.json` — enriched RaterSchema (after both LLM layers)
+- `calculation_metadata.json` — 3-step chain output (final output keys, formula translations)
+
+### Layer 2: 3-Step LLM Chain (`llm_chain.py`)
+
+The chain is controlled by `CHAIN_ENABLED` and runs after Layer 1 in the same background thread:
+
+```
+Step 1: SmartOutputIdentifier
+  → Classify all detected outputs: final | intermediate | display
+  → Terminal formula nodes (not referenced by any other output) = final
+  → Intermediate nodes = hidden by default in PremiumResults
+
+Step 2: DependencyGraphBuilder
+  → Map each input field to the outputs it drives through formula chains
+  → Informs which inputs are "key drivers" of the final premium
+
+Step 3: FormulaTranslator
+  → Convert unsupported Excel formulas (OFFSET+MATCH, deep VLOOKUPs)
+    to equivalent Python expressions
+  → Validated against workbook default outputs (must match within VALIDATION_TOLERANCE)
+  → Translations below FORMULA_TRANSLATION_MIN_CONFIDENCE (default 0.7) are discarded
+```
+
+### Runtime fallback (`formula_runtime.py`)
+
+When the `formulas` library cannot resolve a cell, `CalculationEngine` falls
+back to the LLM-translated Python expression executed by `FormulaRuntime`:
+- Uses Python `ast` module to parse the expression — never calls `eval()` or `exec()`
+- Only allows whitelisted operations: arithmetic, comparisons, math functions, list indexing
+- Provides lookup table data as in-memory dicts accessible from expressions
+- Identical inputs always produce identical outputs (deterministic)
 
 ---
 
@@ -433,15 +509,18 @@ The LLM call is embedded inside the existing upload pipeline.
 
 ```
 langchain-core>=0.3              # Structured output, prompt templates
-# Pick ONE LLM provider:
-langchain-openai>=0.2            # OpenAI (GPT-4o-mini recommended, cheapest)
-# OR
-langchain-community>=0.3         # For Ollama local LLM (zero cost, offline)
+# Pick ONE (or both) LLM providers:
+langchain-google-genai>=2.1      # Google Gemini (gemini-2.0-flash — default, fast & cheap)
+langchain-openai>=0.2            # OpenAI (gpt-4o-mini — fallback option)
 ```
 
 **Note**: We do NOT need full `langchain` or `langchain` agents. Just
 `langchain-core` for structured output parsing + one provider package.
 This is much lighter than the full agent framework.
+
+The default provider is **Google Gemini** (`LLM_PROVIDER=google` in
+`.env`). Set `LLM_PROVIDER=openai` to switch. Both are configured in
+`backend/app/config.py` with sensible defaults.
 
 ---
 

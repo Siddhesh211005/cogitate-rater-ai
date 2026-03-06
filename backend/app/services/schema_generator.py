@@ -18,6 +18,7 @@ from pathlib import Path
 import logging
 
 from app.models.schemas import (
+    CalculationMetadata,
     FieldOption,
     FieldType,
     LLMAnalysisResult,
@@ -65,32 +66,164 @@ _INTERNAL_NAME_PATTERNS = re.compile(
 class SchemaGenerator:
     """Produce an enriched RaterSchema from an Excel file."""
 
-    def generate(self, file_path: str | Path, use_llm: bool = True) -> RaterSchema:
-        """Full pipeline: parse → enrich → (optional) LLM analysis → return."""
+    def generate(self, file_path: str | Path, use_llm: bool = False) -> RaterSchema:
+        """Fast pipeline: parse → heuristic enrich → return.
+
+        LLM analysis is NO LONGER run here by default — call
+        ``run_llm_enrichment()`` in a background thread instead so the
+        upload HTTP response is not blocked by multiple LLM API calls.
+        """
         parser = ExcelRaterParser(file_path)
         schema = parser.extract()   # inspect() is called internally if needed
 
-        # ── Heuristic enrichment (always runs) ────────────────────────
+        # ── Heuristic enrichment (always runs — fast) ─────────────────
         self._enrich_options(schema)
         self._apply_boundary_conditions(schema)
         self._ensure_yes_no_selects(schema)
         self._enrich_groups(schema)
         self._mark_impacts_output(schema)
 
-        # ── LLM-powered analysis (one-time at upload) ────────────────
+        # ── Only run LLM inline if explicitly requested (legacy path) ──
         if use_llm:
-            try:
-                from app.services.llm_analyzer import llm_analyzer
-                llm_result = llm_analyzer.analyze(schema)
-                if llm_result:
-                    self._merge_llm_results(schema, llm_result)
-                    logger.info("LLM analysis merged into schema for %s", schema.rater_name)
-                else:
-                    logger.info("LLM analysis unavailable — using heuristics only")
-            except Exception as e:
-                logger.warning("LLM analysis failed, using heuristics: %s", e)
+            self._run_llm_inline(schema, Path(file_path))
 
         return schema
+
+    # ── Background LLM enrichment (called from upload route) ──────────
+
+    def run_llm_enrichment(self, schema: RaterSchema, file_path: str | Path) -> None:
+        """Run LLM analysis + chain + smoke test.
+
+        Intended to be called in a background thread so the upload
+        response returns immediately after heuristic parsing.
+        """
+        self._run_llm_inline(schema, Path(file_path))
+
+    def _run_llm_inline(self, schema: RaterSchema, file_path: Path) -> None:
+        """Execute LLM analyzer + chain sequentially (slow)."""
+        try:
+            from app.services.llm_analyzer import llm_analyzer
+            llm_result = llm_analyzer.analyze(schema)
+            if llm_result:
+                self._merge_llm_results(schema, llm_result)
+                logger.info("LLM analysis merged into schema for %s", schema.rater_name)
+            else:
+                logger.info("LLM analysis unavailable — using heuristics only")
+        except Exception as e:
+            logger.warning("LLM analysis failed, using heuristics: %s", e)
+
+        try:
+            self._run_llm_chain(schema, file_path)
+        except Exception as e:
+            logger.warning("LLM chain failed, continuing without metadata: %s", e)
+
+    # ── LLM Chain integration ────────────────────────────────────────
+
+    def _run_llm_chain(self, schema: RaterSchema, file_path: Path) -> None:
+        """
+        Run the 3-step LLM chain and save CalculationMetadata.
+        This enriches the schema with output classifications and
+        saves formula translations + dependency graph for runtime use.
+        """
+        from app.services.llm_chain import llm_chain
+
+        chain_result = llm_chain.run(schema, file_path)
+
+        if not chain_result.chain_executed:
+            logger.info("LLM chain was not executed (disabled or unavailable)")
+            return
+
+        # Build calculation metadata
+        metadata = llm_chain.build_metadata(chain_result, schema, file_path.name)
+
+        # Save metadata alongside the workbook
+        meta_path = file_path.parent / "calculation_metadata.json"
+        meta_path.write_text(
+            metadata.model_dump_json(indent=2),
+            encoding="utf-8",
+        )
+        logger.info(
+            "Saved calculation metadata: %d final outputs, %d translations, %d dep maps",
+            len(metadata.final_output_names),
+            len(metadata.formula_translations),
+            len(metadata.dependency_graph),
+        )
+
+        # Run default calculation smoke test
+        self._validate_default_calculation(schema, file_path, metadata)
+
+    def _validate_default_calculation(
+        self,
+        schema: RaterSchema,
+        workbook_path: Path,
+        metadata: CalculationMetadata,
+    ) -> None:
+        """
+        Smoke test: do default inputs produce expected default outputs?
+        Updates metadata with validation results.
+        """
+        from app.services.calculation_engine import engine
+
+        rater_id = workbook_path.parent.name
+        defaults = {f.name: f.default_value for f in schema.input_fields}
+
+        try:
+            result = engine.calculate(
+                rater_id=rater_id,
+                schema=schema,
+                user_inputs=defaults,
+                workbook_path=workbook_path,
+            )
+        except Exception as e:
+            logger.warning("Default calculation smoke test failed: %s", e)
+            metadata.default_validation_passed = False
+            metadata.default_validation_mismatches.append(f"Calculation error: {e}")
+            return
+
+        mismatches = []
+        for field in schema.output_fields:
+            expected = field.default_value
+            actual = result.outputs.get(field.name)
+
+            if expected is None or actual is None:
+                continue
+
+            try:
+                exp_float = float(expected)
+                act_float = float(actual)
+                if exp_float != 0:
+                    error_pct = abs(exp_float - act_float) / abs(exp_float)
+                else:
+                    error_pct = abs(act_float)
+
+                from app.config import VALIDATION_TOLERANCE
+                if error_pct > VALIDATION_TOLERANCE:
+                    mismatches.append(
+                        f"{field.name}: expected={expected}, got={actual} (error={error_pct:.2%})"
+                    )
+            except (ValueError, TypeError):
+                if str(expected).strip() != str(actual).strip():
+                    mismatches.append(
+                        f"{field.name}: expected='{expected}', got='{actual}'"
+                    )
+
+        metadata.default_validation_passed = len(mismatches) == 0
+        metadata.default_validation_mismatches = mismatches
+
+        if mismatches:
+            logger.warning(
+                "Default calculation validation found %d mismatches: %s",
+                len(mismatches), mismatches,
+            )
+        else:
+            logger.info("Default calculation validation PASSED for %s", schema.rater_name)
+
+        # Re-save metadata with validation results
+        meta_path = workbook_path.parent / "calculation_metadata.json"
+        meta_path.write_text(
+            metadata.model_dump_json(indent=2),
+            encoding="utf-8",
+        )
 
     # ── LLM result merging ────────────────────────────────────────────
 

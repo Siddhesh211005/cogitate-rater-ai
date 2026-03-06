@@ -404,7 +404,7 @@ Where factors come from:
 1. **Named range detection is the primary path** — when `Xinput_`/`Xoutput_` ranges exist, use them.
 2. **Label-value scanning is the fallback** — for files like MPL and Excess that don't use the Xinput convention.
 3. **Two workbook loads are needed** — `data_only=False` for formulas, `data_only=True` for computed values.
-4. **The calculation engine should use openpyxl's formula workbook** — set input cell values, then use a formula evaluator (or xlcalc/formulas library) to recompute.
+4. **The calculation engine uses the `formulas` library** — it loads the workbook as a `formulas.ExcelModel`, sets input cell values, then calls `calculate()` / `finish()` to recompute all dependent cells.
 5. **Lookup tables must be extracted intact** — they're critical for VLOOKUP resolution in the calculation engine.
 6. **State-dependent logic is common** — the UI should update available options/rates when state changes.
 7. **Referral flags exist** — Homeowners has `Xoutput_Refer` that indicates when manual underwriting is needed.

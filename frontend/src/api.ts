@@ -82,11 +82,13 @@ export async function fetchSchema(raterId: string): Promise<RaterSchema> {
 /** Calculate premiums with user inputs. */
 export async function calculate(
   req: CalculationRequest,
+  signal?: AbortSignal,
 ): Promise<CalculationResult> {
   const res = await fetchWithRetry(`${BASE}/calculate`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(req),
+    signal,
   });
   return handleResponse<CalculationResult>(res);
 }
@@ -94,6 +96,7 @@ export async function calculate(
 /** Calculate premiums with defaults (no overrides). */
 export async function calculateDefaults(
   raterId: string,
+  signal?: AbortSignal,
 ): Promise<CalculationResult> {
   // Use more retries for defaults — first call triggers model loading which can be slow
   const res = await fetchWithRetry(
@@ -102,6 +105,7 @@ export async function calculateDefaults(
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ rater_id: raterId, inputs: {} }),
+      signal,
     },
     MAX_RETRIES + 1,
   );

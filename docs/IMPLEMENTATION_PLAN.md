@@ -6,45 +6,66 @@
 
 ---
 
-## Current State (as of session start)
+## Current State
 
-### Completed Files
-| File | Lines | Status |
-|------|-------|--------|
-| `backend/app/models/schemas.py` | ~125 | ✅ Complete — all Pydantic models |
-| `backend/app/services/excel_parser.py` | ~514 | ✅ Complete — 2-phase parser |
-| `backend/app/__init__.py` | empty | ✅ Created |
-| `backend/app/services/__init__.py` | empty | ✅ Created |
-| `backend/app/models/__init__.py` | empty | ✅ Created |
-| `backend/app/routers/__init__.py` | empty | ✅ Created |
+### All Components Implemented
 
-### Directory Structure Created
-```
-backend/app/, backend/app/services/, backend/app/models/, backend/app/routers/
-backend/tests/
-frontend/src/components/, frontend/src/hooks/, frontend/src/types/, frontend/public/
-```
+All phases are **complete and functional**. The system is fully operational with:
+- Backend: FastAPI server with Excel parsing, formula-based calculation, LLM analysis
+- Frontend: React 19 + TypeScript + Tailwind CSS 4 dynamic form UI
+- LLM Integration: One-time parse-time analysis via Google Gemini or OpenAI
+
+| File | Status |
+|------|--------|
+| `backend/app/models/schemas.py` | ✅ Complete — all Pydantic models incl. LLM types |
+| `backend/app/services/excel_parser.py` | ✅ Complete — 2-phase parser |
+| `backend/app/services/calculation_engine.py` | ✅ Complete — formulas-based calculation |
+| `backend/app/services/schema_generator.py` | ✅ Complete — heuristic + LLM enrichment |
+| `backend/app/services/rater_store.py` | ✅ Complete — file-based storage |
+| `backend/app/services/llm_analyzer.py` | ✅ Complete — one-time LLM analysis (Gemini/OpenAI) |
+| `backend/app/services/llm_chain.py` | ✅ Complete — 3-step upload-time LLM chain |
+| `backend/app/services/formula_runtime.py` | ✅ Complete — AST-safe Python executor for translated formulas |
+| `backend/app/services/guardrails.py` | ✅ Complete — input/output validation |
+| `backend/app/config.py` | ✅ Complete — all config incl. LLM + .env |
+| `backend/app/main.py` | ✅ Complete — FastAPI with CORS + routers |
+| `backend/app/routers/upload.py` | ✅ Complete — upload, list, delete |
+| `backend/app/routers/calculate.py` | ✅ Complete — calculate + defaults |
+| `backend/app/routers/schema.py` | ✅ Complete — get schema |
+| `frontend/src/types.ts` | ✅ Complete — TypeScript interfaces |
+| `frontend/src/api.ts` | ✅ Complete — native fetch + retry |
+| `frontend/src/App.tsx` | ✅ Complete — **multi-rater tabbed dashboard** (updated 2026-03-03) |
+| `frontend/src/components/*.tsx` | ✅ Complete — all 5 components |
 
 ---
 
 ## Phase 1 — Backend Core Services (Python)
 
-### 1.1 `backend/app/config.py`
+### 1.1 `backend/app/config.py` ✅ Complete
 ```python
-# Configuration constants
-DATA_DIR = Path("backend/data/raters")  # where uploaded raters are stored
+# Configuration — loads .env, defines paths, limits, LLM settings
+DATA_DIR = PROJECT_ROOT / "backend" / "data" / "raters"
 UPLOAD_MAX_SIZE = 50 * 1024 * 1024  # 50MB
 ALLOWED_EXTENSIONS = {".xlsx", ".xls"}
 CALCULATION_TIMEOUT = 30  # seconds
+
+# LLM settings (optional, loaded from .env)
+LLM_PROVIDER = "google"  # or "openai"
+LLM_API_KEY = ""  # from env
+LLM_MODEL_GOOGLE = "gemini-2.0-flash"
+LLM_MODEL_OPENAI = "gpt-4o-mini"
+LLM_ENABLED = True  # set to False to skip LLM analysis
+
+# CORS origins
+CORS_ORIGINS = ["http://localhost:5173", "http://localhost:3000", "http://127.0.0.1:5173"]
 ```
 
-### 1.2 `backend/app/services/rater_store.py`
+### 1.2 `backend/app/services/rater_store.py` ✅ Complete
 Manages storage of uploaded rater files and parsed schemas.
 
-**Functions to implement**:
+**Implemented methods**:
 ```python
 class RaterStore:
-    def __init__(self, base_dir: Path):
+    def __init__(self, base_dir: Path = None):  # defaults to DATA_DIR from config
         ...
     
     def save_rater(self, rater_id: str, file_bytes: bytes, filename: str) -> Path:
@@ -66,406 +87,394 @@ class RaterStore:
         """Delete a rater and all its data"""
 ```
 
-### 1.3 `backend/app/services/calculation_engine.py`
-The most critical service — executes premium calculations.
+### 1.3 `backend/app/services/calculation_engine.py` ✅ Complete
+The most critical service — executes premium calculations using the `formulas` library.
 
-**Strategy**: Use openpyxl to write input values back to the workbook, then use the `formulas` library (or `xlcalc`) to evaluate all formulas and read output values.
+**Strategy**: The `formulas` library compiles the entire Excel workbook into an
+in-memory model. User inputs are mapped to cell references and the model is
+recalculated deterministically.
 
-**Functions to implement**:
+**Implemented methods**:
 ```python
 class CalculationEngine:
     def __init__(self):
-        self._workbook_cache: dict[str, Workbook] = {}
+        self._models: dict[str, Any] = {}      # rater_id → ExcelModel
+        self._filenames: dict[str, str] = {}    # rater_id → original filename
+        self._wb_paths: dict[str, Path] = {}    # rater_id → workbook path
+        self._cached_values: dict[str, dict] = {} # rater_id → default cell values
+        self._lock = threading.Lock()
     
-    def calculate(self, workbook_path: Path, schema: RaterSchema, 
-                  inputs: dict[str, Any]) -> CalculationResult:
+    def load_model(self, rater_id: str, workbook_path: Path) -> None:
+        """Compile an Excel workbook into a formulas ExcelModel (cached)."""
+    
+    def calculate(self, rater_id: str, schema: RaterSchema,
+                  user_inputs: dict[str, Any], workbook_path: Path) -> CalculationResult:
         """
         Main calculation method:
-        1. Load workbook (or use cached copy)
-        2. Clone it (don't modify cached version)
-        3. Write each input value to the correct cell
-        4. Evaluate formulas (using formulas lib or xlcalc)
-        5. Read output cells
-        6. Return CalculationResult
+        1. Load model (or use cached)
+        2. Map field names → cell keys using schema cell_refs
+        3. Call model.calculate(inputs={cell_key: value})
+        4. Extract output values from Solution dict
+        5. Return CalculationResult with outputs, warnings, refer flag
         """
     
-    def _write_inputs(self, wb: Workbook, schema: RaterSchema, 
-                      inputs: dict[str, Any]) -> None:
-        """Write user-provided input values to the correct cells in the workbook"""
-    
-    def _evaluate_formulas(self, wb: Workbook) -> Workbook:
-        """
-        Evaluate all formulas in the workbook.
-        Options:
-          - formulas library: pip install formulas
-          - xlcalc: pip install xlcalc  
-          - openpyxl save + reload with data_only=True (requires LibreOffice)
-        """
-    
-    def _read_outputs(self, wb: Workbook, schema: RaterSchema) -> dict[str, Any]:
-        """Read computed output values from the evaluated workbook"""
-    
-    def _check_referral(self, outputs: dict[str, Any], schema: RaterSchema) -> bool:
-        """Check if any referral flags are triggered"""
+    def unload_model(self, rater_id: str) -> None:
+        """Remove a cached model when rater is deleted."""
 ```
 
-**Important considerations for the formula evaluator**:
-- The `formulas` library (`pip install formulas`) can evaluate Excel formulas in Python
-- Usage: `import formulas; xl_model = formulas.ExcelModel().loads(path).finish(); sol = xl_model.calculate()`
-- It supports VLOOKUP, IF, SUM, AVERAGE, ROUND, OFFSET, MATCH, INDEX, and most common functions
-- For the write-back approach: modify the model's inputs, then recalculate
-- Alternative: use `xlcalc` which has similar capabilities
+**Key implementation details**:
+- Cell keys format: `'[filename]SHEETNAME'!CELL` (formulas library convention)
+- Values are wrapped in `formulas.Ranges` objects; helper `_ranges_to_value()` extracts scalars
+- Workbook sanitization replaces Unicode operators (×→*, ÷→/) before compilation
+- Thread-safe model cache with `threading.Lock()`
+- Unresolved formula detection filters out raw formula strings from outputs
 
-### 1.4 `backend/app/services/schema_generator.py`
-Thin wrapper that takes raw parser output and enriches it for the UI.
+### 1.4 `backend/app/services/schema_generator.py` ✅ Complete
+Orchestrator that takes raw parser output, enriches it with heuristics,
+and optionally merges LLM analysis results.
 
-**Functions to implement**:
+**Implemented methods**:
 ```python
 class SchemaGenerator:
-    def generate(self, parser: ExcelRaterParser) -> RaterSchema:
+    def generate(self, file_path: str | Path, use_llm: bool = True) -> RaterSchema:
         """
-        1. Run parser.inspect() + parser.extract() to get raw RaterSchema
-        2. Enrich with UI hints (field grouping, ordering, validation messages)
-        3. Resolve dropdown options from lookup tables
-        4. Add boundary conditions as validation rules
-        5. Return enriched RaterSchema
+        Full pipeline: parse → enrich → (optional) LLM analysis → return.
+        1. ExcelRaterParser(file_path).extract() — raw extraction
+        2. Heuristic enrichment (always runs):
+           - _enrich_options() — populate SELECT options from lookup tables
+           - _apply_boundary_conditions() — min/max from rater data
+           - _ensure_yes_no_selects() — detect Yes/No fields
+           - _enrich_groups() — assign semantic field groups
+           - _mark_impacts_output() — formula dependency + keyword analysis
+        3. LLM analysis (optional, one-time):
+           - LLMSchemaAnalyzer.analyze(schema) — classify fields
+           - _merge_llm_results() — overlay where confidence ≥ 0.8
         """
-    
-    def _enrich_options(self, schema: RaterSchema) -> None:
-        """For SELECT fields without options, scan lookup tables for possible values"""
-    
-    def _apply_boundary_conditions(self, schema: RaterSchema) -> None:
-        """If the rater has boundary condition rows (like PAR Model), apply min/max to validation"""
+```
+
+### 1.5 `backend/app/services/llm_analyzer.py` ✅ Complete
+One-time LLM analysis of parsed schemas at upload time.
+
+```python
+class LLMSchemaAnalyzer:
+    def analyze(self, schema: RaterSchema) -> dict | None:
+        """Call LLM once to classify fields, trace dependencies.
+        Returns validated analysis dict or None if unavailable."""
+```
+
+### 1.6 `backend/app/services/guardrails.py` ✅ Complete
+Input/output validation for LLM calls.
+
+```python
+class InputGuardrail:
+    def build_prompt_data(self, schema: RaterSchema) -> dict:
+        """Sanitize schema into compact dict safe for LLM consumption."""
+
+class OutputGuardrail:
+    def validate_and_parse(self, raw_text: str, schema: RaterSchema) -> dict | None:
+        """Parse LLM JSON output, validate field names exist in schema."""
 ```
 
 ---
 
-## Phase 2 — API Layer (FastAPI)
+## Phase 2 — API Layer (FastAPI) ✅ Complete
 
-### 2.1 `backend/app/main.py`
+### 2.1 `backend/app/main.py` ✅ Complete
 ```python
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from app.config import CORS_ORIGINS
 
-app = FastAPI(title="Dynamic Insurance Rater API", version="1.0.0")
+app = FastAPI(title="Cogitate Rater Engine", version="0.1.0")
 
-# CORS for frontend dev server
 app.add_middleware(CORSMiddleware, 
-    allow_origins=["http://localhost:5173"],  # Vite dev server
+    allow_origins=CORS_ORIGINS,
+    allow_credentials=True,
     allow_methods=["*"], allow_headers=["*"])
 
-# Include routers
-from app.routers import upload, calculate, schema
+from app.routers import upload, schema, calculate
 app.include_router(upload.router, prefix="/api")
-app.include_router(calculate.router, prefix="/api")
 app.include_router(schema.router, prefix="/api")
+app.include_router(calculate.router, prefix="/api")
+
+@app.get("/health")
+def health_check():
+    return {"status": "ok"}
 ```
 
-### 2.2 `backend/app/routers/upload.py`
+### 2.2 `backend/app/routers/upload.py` ✅ Complete
 ```python
 @router.post("/upload", response_model=UploadResponse)
 async def upload_rater(file: UploadFile):
-    """
-    1. Validate file extension (.xlsx)
-    2. Generate UUID rater_id
-    3. Save file via RaterStore
-    4. Parse with ExcelRaterParser
-    5. Generate schema with SchemaGenerator
-    6. Save schema via RaterStore
-    7. Return rater_id + schema
-    """
-```
-
-### 2.3 `backend/app/routers/calculate.py`
-```python
-@router.post("/calculate", response_model=CalculationResult)
-async def calculate_premium(request: CalculationRequest):
-    """
-    1. Load schema from RaterStore
-    2. Validate inputs against schema
-    3. Run CalculationEngine.calculate()
-    4. Return CalculationResult
-    """
-```
-
-### 2.4 `backend/app/routers/schema.py`
-```python
-@router.get("/schema/{rater_id}", response_model=RaterSchema)
-async def get_schema(rater_id: str):
-    """Load and return the parsed schema for a rater"""
+    """Upload, parse, persist, pre-load model in background."""
 
 @router.get("/raters")
-async def list_raters():
-    """List all uploaded raters"""
+def list_raters():
+    """List all uploaded raters."""
+
+@router.delete("/raters/{rater_id}")
+def delete_rater(rater_id: str):
+    """Delete a rater and all related data."""
+```
+
+### 2.3 `backend/app/routers/calculate.py` ✅ Complete
+```python
+@router.post("/calculate", response_model=CalculationResult)
+def calculate(req: CalculationRequest):
+    """Calculate premiums given input values."""
+
+@router.post("/calculate/defaults", response_model=CalculationResult)
+def calculate_defaults(req: CalculationRequest):
+    """Return default outputs using workbook defaults (no overrides)."""
+```
+
+### 2.4 `backend/app/routers/schema.py` ✅ Complete
+```python
+@router.get("/schema/{rater_id}", response_model=RaterSchema)
+def get_schema(rater_id: str):
+    """Load and return the parsed schema for a rater."""
 ```
 
 ---
 
-## Phase 3 — Frontend (React + TypeScript)
+## Phase 3 — Frontend (React 19 + TypeScript + Tailwind CSS 4) ✅ Complete
 
 ### 3.1 Project Setup
-```bash
-cd frontend
-npm create vite@latest . -- --template react-ts
-npm install axios tailwindcss @headlessui/react
-npx tailwindcss init
-```
+Built with Vite 8, React 19, TypeScript ~5.9, Tailwind CSS 4.
+No axios — uses native `fetch` with automatic retry logic.
 
-### 3.2 `frontend/src/types/rater.ts`
+### 3.2 `frontend/src/types.ts` ✅ Complete
 TypeScript interfaces that mirror the backend Pydantic models:
 ```typescript
-interface FieldOption { label: string; value: any; }
-interface ValidationRule { min_value?: number; max_value?: number; required: boolean; }
 interface RaterField {
     name: string;
     label: string;
     field_type: "text" | "number" | "select" | "date" | "boolean";
-    default_value: any;
+    default_value: unknown;
     options: FieldOption[];
-    validation?: ValidationRule;
+    validation?: ValidationRule | null;
+    sheet: string;
+    cell_ref: string;
+    is_output: boolean;
+    formula?: string | null;
     group: string;
     order: number;
-    is_output: boolean;
-    formula?: string;
+    impacts_output: boolean;
 }
 interface RaterSchema {
     rater_name: string;
     file_name: string;
+    version: string;
+    sheets: SheetInfo[];
     input_fields: RaterField[];
     output_fields: RaterField[];
-    // ... etc
+    lookup_tables: LookupTable[];
+    formula_mappings: FormulaMapping[];
+    llm_analysis?: LLMAnalysisResult | null;
 }
 interface CalculationResult {
-    outputs: Record<string, any>;
+    rater_id: string;
+    outputs: Record<string, unknown>;
     warnings: string[];
     refer: boolean;
 }
-```
-
-### 3.3 `frontend/src/api/client.ts`
-```typescript
-const API_BASE = "http://localhost:8000/api";
-
-export async function uploadRater(file: File): Promise<{ rater_id: string; schema: RaterSchema }> { ... }
-export async function calculatePremium(raterId: string, inputs: Record<string, any>): Promise<CalculationResult> { ... }
-export async function getSchema(raterId: string): Promise<RaterSchema> { ... }
-export async function listRaters(): Promise<Array<{ rater_id: string; rater_name: string }>> { ... }
-```
-
-### 3.4 `frontend/src/components/FileUpload.tsx`
-- Drag-and-drop zone using native HTML5 drag events
-- Accepts only .xlsx files
-- Shows upload progress
-- On success: passes the returned `rater_id` and `schema` to parent
-
-### 3.5 `frontend/src/components/DynamicForm.tsx`
-The heart of the UI. Takes a `RaterSchema` and renders a complete form.
-```typescript
-function DynamicForm({ schema, onCalculate }: Props) {
-    // 1. Initialize form values from schema.input_fields[].default_value
-    const [values, setValues] = useState(initFromSchema(schema));
-    
-    // 2. Group fields by "group" property
-    const groups = useMemo(() => groupFields(schema.input_fields), [schema]);
-    
-    // 3. Debounce calculation requests
-    useEffect(() => {
-        const timer = setTimeout(() => onCalculate(values), 300);
-        return () => clearTimeout(timer);
-    }, [values]);
-    
-    // 4. Render field groups
-    return (
-        <div>
-            {groups.map(([groupName, fields]) => (
-                <FieldGroup key={groupName} title={groupName}>
-                    {fields.map(field => (
-                        <FormField key={field.name} field={field} value={values[field.name]}
-                            onChange={(v) => setValues({...values, [field.name]: v})} />
-                    ))}
-                </FieldGroup>
-            ))}
-        </div>
-    );
+interface RaterMeta {
+    rater_id: string;
+    rater_name?: string;
+    original_filename?: string;
+    uploaded_at?: string;
 }
 ```
 
-### 3.6 `frontend/src/components/FormField.tsx`
+### 3.3 `frontend/src/api.ts` ✅ Complete
+```typescript
+const BASE = "/api";  // proxied via Vite config
+
+// Native fetch with automatic retry (3 retries, exponential backoff)
+async function fetchWithRetry(input: RequestInfo, init?: RequestInit): Promise<Response>
+
+export async function uploadRater(file: File): Promise<UploadResponse>
+export async function listRaters(): Promise<RaterMeta[]>
+export async function fetchSchema(raterId: string): Promise<RaterSchema>
+export async function calculate(req: CalculationRequest): Promise<CalculationResult>
+export async function calculateDefaults(raterId: string): Promise<CalculationResult>
+```
+
+### 3.4 `frontend/src/components/FileUpload.tsx` ✅ Complete
+- Drag-and-drop zone using native HTML5 drag events
+- Accepts only .xlsx files
+- Shows upload progress
+- On success: passes the returned `rater_id` to parent
+
+### 3.5 `frontend/src/components/DynamicForm.tsx` ✅ Complete
+The heart of the UI. Takes a `RaterSchema` and `raterId`, renders a complete form.
+- Initializes form values from `schema.input_fields[].default_value`
+- Groups fields by `group` property into collapsible sections
+- Filters by `impacts_output` to show only relevant fields
+- Calls calculation on form changes
+- Renders `PremiumResults` alongside the form
+
+### 3.6 `frontend/src/components/FormField.tsx` ✅ Complete
 Renders one field based on `field_type`:
 - `text` → `<input type="text">`
 - `number` → `<input type="number" step="any" min={} max={}>`
 - `select` → `<select>` with `<option>` from `field.options`
-- `boolean` → Toggle switch or Yes/No select
+- `boolean` → Yes/No select
 - `date` → `<input type="date">`
 
-All fields show:
-- Label (from `field.label`)
-- Current value
-- Validation error (if min/max violated)
+### 3.7 `frontend/src/components/PremiumResults.tsx` ✅ Complete
+Displays calculation outputs with formatted values, warnings, and referral flags.
 
-### 3.7 `frontend/src/components/PremiumResults.tsx`
-Displays calculation outputs:
-- Each output field shows label + formatted dollar value
-- `Premium_Total` is highlighted/enlarged
-- If `refer=true`, show a warning badge: "⚠ Manual Referral Required"
-- Loading spinner while calculation is in progress
+### 3.8 `frontend/src/components/RaterSelector.tsx` ✅ Complete
+Dropdown to pick from previously uploaded raters.
 
-### 3.8 `frontend/src/App.tsx`
-Top-level layout:
+### 3.9 `frontend/src/App.tsx` ✅ Complete — Updated 2026-03-03
+Multi-rater tabbed dashboard. Multiple raters can be open simultaneously as tabs;
+state (inputs, results, drag-drop layout) for each rater is preserved across tab switches.
+
 ```
-┌─────────────────────────────────────────┐
-│  Header: "Dynamic Insurance Rater"      │
-│  [RaterSelector dropdown] [Upload btn]  │
-├─────────────────┬───────────────────────┤  
-│                 │                       │
-│  DynamicForm    │   PremiumResults      │
-│  (left 60%)     │   (right 40%)         │
-│                 │                       │
-│                 │                       │
-└─────────────────┴───────────────────────┘
+┌──────────────────────────────────────────────────────────────────┐
+│  Header: "Cogitate Rater Engine"  [CR logo]                      │
+│  Tab strip: │ Dashboard │ PAR × │ MPL × │ Homeowners × │ ...     │
+├──────────────────────────────────────────────────────────────────┤
+│  (Dashboard tab active):                                         │
+│    FileUpload zone                                               │
+│    Open Raters quick-link cards (one per open tab)               │
+│                                                                  │
+│  (Rater tab active):                                             │
+│    DynamicForm + PremiumResults for that rater                   │
+│    (all other DynamicForms hidden via display:none, not unmounted)│
+├──────────────────────────────────────────────────────────────────┤
+│  Footer: version info                                            │
+└──────────────────────────────────────────────────────────────────┘
 ```
+
+**State model:**
+```typescript
+interface LoadedRater { raterId: string; raterName: string; schema: RaterSchema; }
+const [loadedRaters, setLoadedRaters] = useState<LoadedRater[]>([]);
+const [activeTab, setActiveTab] = useState<'home' | string>('home');
+```
+
+**Mount-and-hide**: All `DynamicForm` instances are rendered simultaneously inside
+`<div style={{ display: activeTab === r.raterId ? 'block' : 'none' }}>` wrappers.
+This preserves each rater's React state (values, result, groupOverrides, debounce timers,
+AbortController) without any changes to `DynamicForm.tsx`.
+
+**Duplicate guard**: If `onUploaded` receives a `rater_id` that already exists in
+`loadedRaters`, the tab is focused without creating a duplicate.
+
+**Tab close**: Removing a tab falls back to the nearest sibling tab, or Dashboard if none remain.
 
 ---
 
-## Phase 4 — LangChain Agent (Optional)
+## Phase 4 — LLM Integration ✅ Complete
 
-### 4.1 `backend/app/langchain_agent/tools.py`
-Custom LangChain tools:
+Instead of a full LangChain/LangGraph agent, the LLM integration uses a
+simpler and more effective **parse-time-only** approach:
+
+### 4.1 `backend/app/services/llm_analyzer.py` ✅ Complete
+Layer 1 — single structured LLM call at upload time. Supports Google Gemini and OpenAI.
+- Receives sanitized schema data (never raw Excel)
+- Returns field classifications, dependency graph, boundary conditions
+- Results validated by guardrails before merging (confidence ≥ 0.8 threshold)
+
+### 4.2 `backend/app/services/llm_chain.py` ✅ Complete
+Layer 2 — 3-step upload-time LLM chain (controlled by `CHAIN_ENABLED`):
+
 ```python
-@tool
-def inspect_workbook(file_path: str) -> str:
-    """Lists all sheets, named ranges, and dimensions of an Excel workbook."""
-
-@tool  
-def read_cell_range(file_path: str, sheet: str, cell_range: str) -> str:
-    """Reads values from a specific cell range in the workbook."""
-
-@tool
-def identify_input_fields(file_path: str) -> str:
-    """Uses ExcelRaterParser to identify input fields and returns them as JSON."""
-
-@tool
-def generate_rater_schema(file_path: str) -> str:
-    """Runs the full parsing pipeline and returns the RaterSchema JSON."""
+class LLMChain:
+    def run(self, schema: RaterSchema, wb_path: Path) -> ChainResult:
+        """
+        Step 1: SmartOutputIdentifier
+          → Classify each detected output as: final | intermediate | display
+          → Terminal formula nodes (not referenced by other outputs) = final
+        Step 2: DependencyGraphBuilder
+          → Map each input field → output fields it drives via formula chains
+        Step 3: FormulaTranslator
+          → Convert unsupported formulas (OFFSET+MATCH, deep VLOOKUP) to Python
+          → Validate translation against workbook default outputs
+          → Discard translations with error > FORMULA_TRANSLATION_MIN_CONFIDENCE
+        """
 ```
 
-### 4.2 `backend/app/langchain_agent/agent.py`
-LangGraph agent with nodes:
-1. **DataInspector** — calls `inspect_workbook`
-2. **Planner** — decides parsing strategy based on inspection
-3. **Extractor** — calls parsing tools
-4. **Validator** — verifies completeness of schema
+Results are persisted as `calculation_metadata.json` next to `schema.json`.
 
-System prompt includes guardrail:
+### 4.3 `backend/app/services/formula_runtime.py` ✅ Complete
+AST-based safe executor for LLM-translated Python expressions.
+- Whitelist: arithmetic, comparisons, math functions, list indexing only
+- Forbidden: `eval`, `exec`, `__import__`, globals, locals
+- Provides lookup table dicts as namespace
+- Used as fallback when `formulas` library cannot resolve a cell
+
+```python
+class FormulaRuntime:
+    def execute(self, expression: str, inputs: dict, lookups: dict) -> Any:
+        """Safely evaluate a Python expression with AST parsing."""
 ```
-You must answer using ONLY the provided Excel data. Do NOT use outside knowledge.
-If information is missing, say "Insufficient data to provide a reliable answer."
-```
+
+### 4.4 `backend/app/services/guardrails.py` ✅ Complete
+Input and output validation:
+- `InputGuardrail`: Strips file paths, limits token count, sanitizes schema data
+- `OutputGuardrail`: Validates LLM field names against actual schema, enforces confidence thresholds
+
+See `docs/LANGCHAIN_INTEGRATION.md` for the full design rationale.
 
 ---
 
 ## Phase 5 — Testing & Validation
 
-### 5.1 `backend/tests/test_parser.py`
-Test the parser against all 4 sample raters:
-```python
-def test_homeowners_parser():
-    """Verify Homeowners Rater parses 9 inputs, 7 outputs"""
-    parser = ExcelRaterParser("docs/sample rater inputs/Homeowners Rater.xlsx")
-    schema = parser.extract()
-    assert len(schema.input_fields) >= 9
-    assert len(schema.output_fields) >= 6
-    assert any(f.name == "Year_Built" for f in schema.input_fields)
-    assert any(f.name == "Premium_Total" for f in schema.output_fields)
-
-def test_mpl_parser():
-    """Verify MPL Rater parses inputs from label/value pairs"""
-    parser = ExcelRaterParser("docs/sample rater inputs/MPL Rater for Old Republic v2 updated.xlsx")
-    schema = parser.extract()
-    assert len(schema.input_fields) > 5
-    assert len(schema.lookup_tables) > 0
-
-def test_par_parser():
-    """Verify PAR Model parses 13 inputs, 7 outputs with boundary conditions"""
-    ...
-
-def test_excess_parser():
-    """Verify Excess rater parses multi-sheet inputs"""
-    ...
-```
-
-### 5.2 `backend/tests/test_calculation.py`
-Compare Python-computed outputs against Excel's computed values:
-```python
-def test_homeowners_calculation_matches_excel():
-    """Verify default inputs produce the same premium as the Excel file"""
-    engine = CalculationEngine()
-    schema = load_test_schema("Homeowners")
-    default_inputs = {f.name: f.default_value for f in schema.input_fields}
-    result = engine.calculate(workbook_path, schema, default_inputs)
-    
-    # Compare against data_only=True values from the Excel
-    wb_data = openpyxl.load_workbook(path, data_only=True)
-    expected_total = wb_data["Homeowners"]["J11"].value
-    assert abs(result.outputs["Premium_Total"] - expected_total) < 0.02
-```
-
-### 5.3 `backend/tests/test_api.py`
-Integration tests for API endpoints.
+### Root-level test files
+- `test_api.py` — API integration tests (uploads Homeowners rater, tests calculate)
+- `test_all_raters.py` — Batch test across all 4 sample raters
+- `bench_calc.py` — Calculation performance benchmarking
 
 ---
 
-## Phase 6 — Deployment & Polish
+## Phase 6 — Dependencies & Running
 
-### 6.1 `backend/requirements.txt`
+### Python Dependencies (install via pip)
 ```
 fastapi>=0.104.0
 uvicorn>=0.24.0
 python-multipart>=0.0.6
 openpyxl>=3.1.2
-pandas>=2.1.0
 pydantic>=2.5.0
 formulas>=1.2.0
-langchain>=0.1.0
-langchain-openai>=0.0.5
-langgraph>=0.0.20
+numpy
+# Optional LLM support:
+langchain-core>=0.3
+langchain-google-genai    # for Google Gemini
+# OR
+langchain-openai>=0.2     # for OpenAI
 ```
 
-### 6.2 `frontend/package.json` dependencies
+Note: No `requirements.txt` file exists — dependencies are installed directly into the `.venv`.
+
+### Frontend Dependencies (from `package.json`)
 ```json
 {
   "dependencies": {
-    "react": "^18.2.0",
-    "react-dom": "^18.2.0",
-    "axios": "^1.6.0"
+    "@tailwindcss/vite": "^4.2.0",
+    "react": "^19.2.0",
+    "react-dom": "^19.2.0",
+    "tailwindcss": "^4.2.0"
   },
   "devDependencies": {
-    "typescript": "^5.3.0",
-    "vite": "^5.0.0",
-    "@vitejs/plugin-react": "^4.2.0",
-    "tailwindcss": "^3.4.0",
-    "autoprefixer": "^10.4.0",
-    "postcss": "^8.4.0"
+    "@vitejs/plugin-react": "^5.1.1",
+    "typescript": "~5.9.3",
+    "vite": "^8.0.0-beta.13"
   }
 }
 ```
 
-### 6.3 `.gitignore`
-```
-__pycache__/
-*.pyc
-.venv/
-backend/data/raters/
-node_modules/
-dist/
-.env
-```
+Note: No axios — the API client uses native `fetch` with retry logic.
 
-### 6.4 Running the Project
+### Running the Project
 ```bash
 # Backend
 cd backend
-pip install -r requirements.txt
+pip install fastapi uvicorn python-multipart openpyxl formulas pydantic numpy
 uvicorn app.main:app --reload --port 8000
 
 # Frontend
@@ -474,34 +483,49 @@ npm install
 npm run dev  # starts on http://localhost:5173
 ```
 
+### Environment Variables (backend/.env)
+```
+LLM_PROVIDER=google                     # or "openai"
+LLM_API_KEY=your-api-key-here
+LLM_MODEL_GOOGLE=gemini-2.0-flash
+LLM_MODEL_OPENAI=gpt-4o-mini
+LLM_ENABLED=true                        # set false to skip both LLM layers
+CHAIN_ENABLED=true                      # set false to skip 3-step chain (keeps llm_analyzer)
+FORMULA_TRANSLATION_MIN_CONFIDENCE=0.7  # discard chain Step 3 translations below this
+VALIDATION_TOLERANCE=0.01               # max relative error for formula validation (1%)
+HEAVY_SHEET_FORMULA_THRESHOLD=500       # freeze sheets with > N formula cells
+CALCULATION_TIMEOUT=30                  # seconds before calculation request is aborted
+```
+
 ---
 
-## Implementation Order (Recommended)
+## Implementation Order (All Complete)
 
-1. ✅ `backend/app/models/schemas.py` — DONE
-2. ✅ `backend/app/services/excel_parser.py` — DONE  
-3. `backend/app/config.py`
-4. `backend/app/services/rater_store.py`
-5. `backend/app/services/schema_generator.py`
-6. `backend/app/services/calculation_engine.py`
-7. `backend/app/main.py`
-8. `backend/app/routers/upload.py`
-9. `backend/app/routers/schema.py`
-10. `backend/app/routers/calculate.py`
-11. `backend/tests/test_parser.py` — validate parser works
-12. `frontend/` — project setup (Vite + React + TS)
-13. `frontend/src/types/rater.ts`
-14. `frontend/src/api/client.ts`
-15. `frontend/src/components/FormField.tsx`
-16. `frontend/src/components/FieldGroup.tsx`
-17. `frontend/src/components/DynamicForm.tsx`
-18. `frontend/src/components/FileUpload.tsx`
-19. `frontend/src/components/PremiumResults.tsx`
-20. `frontend/src/components/RaterSelector.tsx`
-21. `frontend/src/App.tsx`
-22. `backend/tests/test_calculation.py`
-23. `backend/app/langchain_agent/` — optional AI agent
-24. `README.md` — final documentation
+1. ✅ `backend/app/models/schemas.py`
+2. ✅ `backend/app/services/excel_parser.py`
+3. ✅ `backend/app/config.py`
+4. ✅ `backend/app/services/rater_store.py`
+5. ✅ `backend/app/services/schema_generator.py`
+6. ✅ `backend/app/services/calculation_engine.py`
+7. ✅ `backend/app/services/llm_analyzer.py`
+8. ✅ `backend/app/services/llm_chain.py`
+9. ✅ `backend/app/services/formula_runtime.py`
+10. ✅ `backend/app/services/guardrails.py`
+11. ✅ `backend/app/main.py`
+12. ✅ `backend/app/routers/upload.py`
+13. ✅ `backend/app/routers/schema.py`
+14. ✅ `backend/app/routers/calculate.py`
+15. ✅ `frontend/src/types.ts`
+16. ✅ `frontend/src/api.ts`
+17. ✅ `frontend/src/components/FormField.tsx`
+18. ✅ `frontend/src/components/DynamicForm.tsx`
+19. ✅ `frontend/src/components/FileUpload.tsx`
+20. ✅ `frontend/src/components/PremiumResults.tsx`
+21. ✅ `frontend/src/components/RaterSelector.tsx`
+22. ✅ `frontend/src/App.tsx` — **updated 2026-03-03** (multi-rater tabbed dashboard)
+23. ✅ `test_api.py`
+24. ✅ `test_all_raters.py`
+25. ✅ `bench_calc.py`
 
 ---
 
@@ -509,14 +533,38 @@ npm run dev  # starts on http://localhost:5173
 
 1. **Python environment**: `.venv` at project root, Python 3.14. Activate with: `C:/Users/Siddhesh/Cogitate-project-v2/.venv/Scripts/python.exe`
 
-2. **The `formulas` library is key**: It evaluates Excel formulas in Python. Without it, the calculation engine won't work. Install with `pip install formulas`.
+2. **The `formulas` library is key**: It compiles the entire Excel workbook into an in-memory model. Usage: `formulas.ExcelModel().loads(path).finish()` then `.calculate(inputs=...)`. Cell keys follow the format `'[filename]SHEETNAME'!CELL`.
 
-3. **The Excess rater is hardest to parse**: 27 sheets, no Xinput_ convention, complex cross-sheet formulas. The label-value scanner handles it, but AI-assisted parsing (LangChain) would improve accuracy.
+3. **LLM is optional**: Set `LLM_ENABLED=false` in `.env` to skip LLM analysis. The system falls back to heuristics with zero degradation.
 
-4. **Some named ranges reference deleted sheets**: MPL Rater's named ranges point to `[1]Input` which doesn't exist. The parser must handle this gracefully (already does via try/except).
+4. **Two-layer LLM integration**: `llm_analyzer.py` (Layer 1, single structured call) and `llm_chain.py` (Layer 2, 3-step chain). Both run in a background thread after upload. Both are optional — set `LLM_ENABLED=false` to skip both, or `CHAIN_ENABLED=false` to keep Layer 1 only. The original plan for a LangGraph agent was dropped in favour of these simpler targeted calls.
 
-5. **Homeowners Rater has rate tables in far-right columns** (AA-AP, rows 200-700+). These aren't detected as "lookup tables" by the current parser because they're in the same sheet as inputs. The calculation engine handles this fine since it evaluates the whole workbook.
+5. **Frontend uses native fetch**: No axios. The `api.ts` client has built-in retry logic with exponential backoff for transient network errors.
 
-6. **PAR Model has a solver** (xSolve sheet): Xinput_12_CalcBy and Xinput_13_PremTarget support a goal-seek feature. This is advanced and can be deferred.
+6. **The Excess rater is hardest to parse**: 27 sheets, no Xinput_ convention, complex cross-sheet formulas. The label-value scanner handles it.
 
-7. **User's priority is accuracy of premium calculation over UI polish**. Focus on getting the calculation engine right first.
+7. **Some named ranges reference deleted sheets**: MPL Rater's named ranges point to `[1]Input` which doesn't exist. The parser handles this gracefully.
+
+8. **PAR Model has a solver** (xSolve sheet): Xinput_12_CalcBy and Xinput_13_PremTarget support a goal-seek feature. This is advanced and deferred.
+
+9. **Sample rater files in `docs/sample rater inputs/`** are reference-only. They are NOT used by the application at runtime. Actual raters are uploaded via the API and stored in `backend/data/raters/<uuid>/`.
+
+10. **No `requirements.txt`**: Dependencies are installed directly into the venv. Consider creating one for reproducibility.
+
+11. **Multi-rater tabs**: `App.tsx` now uses a `LoadedRater[]` array and a tab strip. All `DynamicForm` instances are mounted simultaneously and hidden/shown with `display:none`. No backend changes were required. Each rater's form state (values, calculation result, drag-drop layout) persists across tab switches.
+
+---
+
+## Recent Bug Fixes (Feb 27, 2026)
+
+All of these are **resolved and merged** into the current codebase:
+
+| # | File | Fix | Description |
+|---|------|-----|-------------|
+| 1 | `excel_parser.py` | De-duplicate input/output field names | When an input (col B) and formula output (col C) share the same label, the output is now suffixed `_calculated`. Prevents key collisions that caused raw user inputs to appear in output rows. |
+| 2 | `excel_parser.py` | Non-null numeric defaults | Numeric input fields now default to `0` instead of `null`. Prevents empty-cell formula errors on first load. |
+| 3 | `calculation_engine.py` | Python VLOOKUP fallback | `_resolve_vlookups_python()` rewritten to read lookup ranges directly from openpyxl, handle same-sheet cell references (e.g. `VLOOKUP(C27,...)`), and parse `IF()`-wrapped formulas to select the correct branch. |
+| 4 | `PremiumResults.tsx` | Zero-premium warning banner | Added warning when all final premiums are $0, plus an info notice when many outputs cannot be computed due to unresolved formula dependencies. |
+| 5 | `excel_parser.py` | Empty input cell detection | `_extract_empty_input_cells()` now scans output formulas for same-sheet bare cell references (e.g. `C27` in `VLOOKUP(C27,...)`) and registers them as input fields — previously these risk-factor cells were invisible to the parser. |
+
+**Test results after fixes**: Excess Follow Form now returns $3,000,000 with sample inputs (was $0 before); 6 of 7 VLOOKUP-dependent outputs resolve correctly.

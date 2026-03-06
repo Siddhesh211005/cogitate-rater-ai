@@ -92,9 +92,18 @@ export interface CalculationRequest {
   inputs: Record<string, unknown>;
 }
 
+export interface OutputFieldMeta {
+  name: string;
+  label: string;
+  group: string;
+  order: number;
+  field_type: string;
+}
+
 export interface CalculationResult {
   rater_id: string;
   outputs: Record<string, unknown>;
+  output_fields_meta: OutputFieldMeta[];
   warnings: string[];
   refer: boolean;
 }

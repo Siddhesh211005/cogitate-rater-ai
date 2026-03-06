@@ -24,7 +24,8 @@ by the frontend's `DynamicForm` component to render the UI.
   "input_fields": [ ... RaterField ... ],
   "output_fields": [ ... RaterField ... ],
   "lookup_tables": [ ... LookupTable ... ],
-  "formula_mappings": [ ... FormulaMapping ... ]
+  "formula_mappings": [ ... FormulaMapping ... ],
+  "llm_analysis": { ... LLMAnalysisResult or null ... }
 }
 ```
 
@@ -62,7 +63,8 @@ by the frontend's `DynamicForm` component to render the UI.
   "is_output": false,
   "formula": null,
   "group": "Property Details",
-  "order": 1
+  "order": 1,
+  "impacts_output": true
 }
 ```
 
@@ -80,7 +82,8 @@ by the frontend's `DynamicForm` component to render the UI.
   "is_output": true,
   "formula": "=Y68",
   "group": "Premium Output",
-  "order": 0
+  "order": 0,
+  "impacts_output": true
 }
 ```
 
@@ -102,7 +105,8 @@ by the frontend's `DynamicForm` component to render the UI.
   "is_output": false,
   "formula": null,
   "group": "Coverage",
-  "order": 3
+  "order": 3,
+  "impacts_output": true
 }
 ```
 
@@ -179,6 +183,48 @@ by the frontend's `DynamicForm` component to render the UI.
   },
   "warnings": [],
   "refer": false
+}
+```
+
+### Request: `POST /api/calculate/defaults`
+Same as `/api/calculate` but with empty inputs — returns defaults from the workbook.
+```json
+{
+  "rater_id": "a1b2c3d4-e5f6-...",
+  "inputs": {}
+}
+```
+
+---
+
+## LLM Analysis Result (optional, stored in schema)
+
+```json
+{
+  "llm_analysis": {
+    "field_classifications": [
+      {
+        "field_name": "Territory",
+        "impacts_premium": true,
+        "confidence": 0.98,
+        "reasoning": "Referenced by VLOOKUP in premium formula chain",
+        "suggested_group": "Rating Factors"
+      }
+    ],
+    "premium_logic_summary": {
+      "primary_outputs": ["Premium_Total"],
+      "key_drivers": ["Territory", "Building_limit", "Coverage_type"],
+      "formula_chain_description": "Inputs feed VLOOKUP rate tables..."
+    },
+    "dependency_graph": {
+      "Premium_Total": {
+        "direct_inputs": ["Territory", "Building_limit"],
+        "lookup_tables_used": ["rate_table_1"]
+      }
+    },
+    "llm_provider": "google",
+    "analyzed": true
+  }
 }
 ```
 

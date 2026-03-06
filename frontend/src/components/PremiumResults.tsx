@@ -1,38 +1,14 @@
+import type { OutputFieldMeta } from "../types";
+
 interface Props {
   outputs: Record<string, unknown>;
+  outputFieldsMeta: OutputFieldMeta[];
   warnings: string[];
   refer: boolean;
   calculating?: boolean;
 }
 
 // ── Helpers ──────────────────────────────────────────────────────────────
-
-/** Keywords that identify a "final premium" row (highlighted at top). */
-const FINAL_KEYWORDS = [
-  "final_premium",
-  "final_premium_prior",
-  "total_premium",
-  "premium_total",
-  "total_adjusted_premium",
-  "net_premium",
-];
-
-/**
- * Keywords that identify a "significant" output row — premiums, fees,
- * taxes, and totals that the user actually cares about.
- */
-const SIGNIFICANT_KEYWORDS = [
-  "premium",
-  "total",
-  "tax",
-  "fee",
-  "empa",
-  "surcharge",
-  "commission",
-  "net_",
-  "gross_",
-  "final",
-];
 
 /** Values that represent formula evaluation errors. */
 function isErrorValue(val: unknown): boolean {
@@ -44,13 +20,14 @@ function isErrorValue(val: unknown): boolean {
 function isFormulaString(val: unknown): boolean {
   if (typeof val !== "string") return false;
   const s = val.trim();
-  // Excel function calls: VLOOKUP(...), IF(...), SUM(...), etc.
-  if (/\b(VLOOKUP|HLOOKUP|INDEX|MATCH|IF|SUM|SUMIF|COUNTIF|AVERAGE|MIN|MAX|LEFT|RIGHT|MID|ROUND|IFERROR|AND|OR|NOT|TRIM|CONCATENATE|CHOOSE|OFFSET|INDIRECT|LOOKUP|TEXT|VALUE)\s*\(/i.test(s))
+  if (
+    /\b(VLOOKUP|HLOOKUP|INDEX|MATCH|IF|SUM|SUMIF|COUNTIF|AVERAGE|MIN|MAX|LEFT|RIGHT|MID|ROUND|IFERROR|AND|OR|NOT|TRIM|CONCATENATE|CHOOSE|OFFSET|INDIRECT|LOOKUP|TEXT|VALUE)\s*\(/i.test(
+      s,
+    )
+  )
     return true;
-  // Cell reference arithmetic: C36*B33*C23, B38*B13
   if (/^[A-Z]{1,3}\d{1,6}\s*[\*\+\-\/\^]\s*[A-Z]{1,3}\d{1,6}/i.test(s))
     return true;
-  // Sheet!Cell references: Rater!B1, 'Pick List'!A44
   if (/[A-Za-z0-9_ ]+![A-Z]{1,3}\d{1,6}/i.test(s) && s.length < 80)
     return true;
   return false;
@@ -68,78 +45,143 @@ function isSkippableValue(val: unknown): boolean {
   return false;
 }
 
-/** True when the key looks like a final-premium line. */
-function isFinalPremium(key: string): boolean {
-  const lower = key.toLowerCase();
-  if (lower === "premium" || lower === "final" || lower === "total") return true;
-  return FINAL_KEYWORDS.some((kw) => lower.includes(kw));
-}
-
-/** True when the key matches a "significant" output (premium, fee, tax, total). */
-function isSignificantOutput(key: string): boolean {
-  if (isFinalPremium(key)) return true;
-  const lower = key.toLowerCase();
-  return SIGNIFICANT_KEYWORDS.some((kw) => lower.includes(kw));
-}
-
-function formatLabel(key: string): string {
-  return key
-    .replace(/^\d+_/, "")
-    .replace(/_/g, " ")
+/** Format a label for display — strip numeric prefixes and clean up. */
+function formatLabel(label: string): string {
+  return label
+    .replace(/^\d+[\s_]+/, "") // strip leading "01_", "02 ", etc.
     .replace(/\b\w/g, (c) => c.toUpperCase())
-    .replace(/\bMm\b/g, "MM")
-    .replace(/\bIdl\b/g, "IDL")
-    .replace(/\bDic\b/g, "DIC")
-    .replace(/\bSec\b/g, "SEC")
-    .replace(/\bErp\b/g, "ERP")
-    .replace(/\bAop\b/g, "AOP")
-    .replace(/\bD O\b/g, "D&O")
-    .replace(/\bM A\b/g, "M&A");
+    .trim();
 }
 
+/**
+ * Format a numeric value with appropriate precision.
+ * - Rates (small numbers): show 2-4 decimals, no currency symbol
+ * - Dollar/currency amounts: show with 2 decimals and currency symbol
+ * - Integers: show without decimals
+ */
 function formatValue(val: unknown): string {
   if (isErrorValue(val)) return String(val);
   if (typeof val === "number") {
-    if (Math.abs(val) < 10 && val !== Math.floor(val)) {
+    // Integer values (terms, ages, counts) — no decimals
+    if (Number.isInteger(val) && Math.abs(val) < 1000) {
+      return val.toLocaleString("en-US");
+    }
+    // Small decimal values likely rates/factors — show with precision
+    if (Math.abs(val) < 100 && val !== Math.floor(val)) {
       return val.toLocaleString("en-US", {
         minimumFractionDigits: 2,
         maximumFractionDigits: 4,
       });
     }
+    // Larger values — formatted number with 2 decimals (no currency symbol)
     return val.toLocaleString("en-US", {
-      style: "currency",
-      currency: "USD",
-      minimumFractionDigits: 0,
-      maximumFractionDigits: 0,
+      minimumFractionDigits: 2,
+      maximumFractionDigits: 2,
     });
   }
   return String(val ?? "—");
+}
+
+/** Clean up group names for display. */
+function formatGroupName(group: string): string {
+  return group
+    .replace(/^Xreport_/i, "")
+    .replace(/_/g, " ");
+}
+
+/** True when the name/label looks like a primary premium output. */
+function isPrimaryOutput(name: string, label: string): boolean {
+  const lower = (name + " " + label).toLowerCase();
+  return (
+    lower.includes("premium") ||
+    lower.includes("prem") ||
+    lower.includes("annual") ||
+    lower.includes("modal") ||
+    lower.includes("rate") ||
+    lower.includes("discount")
+  );
 }
 
 // ── Component ────────────────────────────────────────────────────────────
 
 export default function PremiumResults({
   outputs,
+  outputFieldsMeta,
   warnings,
   refer,
   calculating,
 }: Props) {
-  const entries = Object.entries(outputs).filter(
-    ([, v]) => !isSkippableValue(v),
+  // Build display entries using metadata for proper labels, grouping, ordering
+  const metaByName = new Map(
+    (outputFieldsMeta ?? []).map((m) => [m.name, m]),
   );
 
-  // Classify into: finals (highlighted), significant (shown), details (collapsed)
-  const finals: [string, unknown][] = [];
-  const significant: [string, unknown][] = [];
-  const details: [string, unknown][] = [];
+  type DisplayEntry = {
+    key: string;
+    label: string;
+    value: unknown;
+    group: string;
+    order: number;
+    isPrimary: boolean;
+  };
 
-  for (const [k, v] of entries) {
-    if (isFinalPremium(k)) finals.push([k, v]);
-    else if (isSignificantOutput(k)) significant.push([k, v]);
-    else details.push([k, v]);
+  const entries: DisplayEntry[] = [];
+
+  // First, add all outputs that have metadata (preserves schema ordering)
+  for (const meta of outputFieldsMeta ?? []) {
+    const val = outputs[meta.name];
+    if (isSkippableValue(val)) continue;
+    entries.push({
+      key: meta.name,
+      label: formatLabel(meta.label),
+      value: val,
+      group: meta.group,
+      order: meta.order,
+      isPrimary: isPrimaryOutput(meta.name, meta.label),
+    });
   }
 
-  const hasErrors = entries.some(([, v]) => isErrorValue(v));
+  // Then add any outputs NOT in metadata (legacy/extra outputs)
+  for (const [key, val] of Object.entries(outputs)) {
+    if (metaByName.has(key)) continue;
+    if (isSkippableValue(val)) continue;
+    entries.push({
+      key,
+      label: formatLabel(key.replace(/_/g, " ")),
+      value: val,
+      group: "Other",
+      order: 999,
+      isPrimary: isPrimaryOutput(key, key),
+    });
+  }
+
+  // Sort by order
+  entries.sort((a, b) => a.order - b.order);
+
+  // Group entries by their group
+  const groupedEntries = new Map<string, DisplayEntry[]>();
+  for (const entry of entries) {
+    if (!groupedEntries.has(entry.group)) {
+      groupedEntries.set(entry.group, []);
+    }
+    groupedEntries.get(entry.group)!.push(entry);
+  }
+
+  const hasErrors = entries.some((e) => isErrorValue(e.value));
+  const totalOutputs = Object.keys(outputs).length;
+  const skippedCount = totalOutputs - entries.length;
+
+  // Check if all premium-related outputs are zero
+  const primaryEntries = entries.filter((e) => e.isPrimary);
+  const allPremiumsZero =
+    primaryEntries.length > 0 &&
+    primaryEntries.every(
+      (e) =>
+        e.value === 0 ||
+        e.value === "$0" ||
+        e.value === "0" ||
+        e.value === null,
+    );
 
   if (entries.length === 0 && !calculating) {
     return (
@@ -157,93 +199,90 @@ export default function PremiumResults({
         </div>
       )}
 
-      {/* ── Key Outputs Table ───────────────────────────────────────── */}
-      <div className="overflow-hidden rounded-lg border border-gray-200 shadow-sm">
-        <table className="w-full text-sm">
-          <thead>
-            <tr className="bg-gray-50 border-b border-gray-200">
-              <th className="text-left px-4 py-2.5 font-semibold text-gray-600">
-                Output
-              </th>
-              <th className="text-right px-4 py-2.5 font-semibold text-gray-600">
-                Value
-              </th>
-            </tr>
-          </thead>
-          <tbody className="divide-y divide-gray-100">
-            {/* Significant rows (premiums, fees, taxes) */}
-            {significant.map(([key, val]) => {
-              const err = isErrorValue(val);
-              return (
-                <tr key={key} className={err ? "bg-red-50/40" : "bg-white"}>
-                  <td className="px-4 py-2.5 text-gray-700">
-                    {formatLabel(key)}
-                  </td>
-                  <td
-                    className={`px-4 py-2.5 text-right tabular-nums font-medium ${
-                      err ? "text-red-400 italic" : "text-gray-900"
-                    }`}
-                  >
-                    {formatValue(val)}
-                  </td>
-                </tr>
-              );
-            })}
-
-            {/* Final premium / total rows — highlighted */}
-            {finals.map(([key, val]) => {
-              const err = isErrorValue(val);
-              return (
-                <tr
-                  key={key}
-                  className="bg-blue-600 text-white font-semibold"
-                >
-                  <td className="px-4 py-3">{formatLabel(key)}</td>
-                  <td
-                    className={`px-4 py-3 text-right tabular-nums text-lg ${
-                      err ? "text-red-200 italic font-normal" : ""
-                    }`}
-                  >
-                    {formatValue(val)}
-                  </td>
-                </tr>
-              );
-            })}
-          </tbody>
-        </table>
-      </div>
-
-      {/* ── Collapsible detail rows ─────────────────────────────────── */}
-      {details.length > 0 && (
-        <details className="text-sm">
-          <summary className="cursor-pointer text-gray-400 hover:text-gray-600 font-medium text-xs">
-            {details.length} additional output detail{details.length > 1 ? "s" : ""}
-          </summary>
-          <div className="mt-2 overflow-hidden rounded-lg border border-gray-200 shadow-sm">
-            <table className="w-full text-sm">
-              <tbody className="divide-y divide-gray-100">
-                {details.map(([key, val]) => {
-                  const err = isErrorValue(val);
-                  return (
-                    <tr key={key} className={err ? "bg-red-50/40" : "bg-white"}>
-                      <td className="px-4 py-2 text-gray-500">
-                        {formatLabel(key)}
-                      </td>
-                      <td
-                        className={`px-4 py-2 text-right tabular-nums ${
-                          err ? "text-red-400 italic" : "text-gray-600"
-                        }`}
-                      >
-                        {formatValue(val)}
-                      </td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
-          </div>
-        </details>
+      {/* ── Zero premium warning ────────────────────────────────────── */}
+      {allPremiumsZero && !calculating && (
+        <div className="bg-amber-50 border border-amber-200 rounded-lg p-3 text-amber-800 text-xs">
+          <p className="font-semibold mb-1">All premium outputs are $0</p>
+          <p>
+            This may indicate that required input fields are empty or that the
+            calculation engine couldn't resolve some formula dependencies. Try
+            filling in all required fields (marked with{" "}
+            <span className="text-red-500">*</span>).
+          </p>
+        </div>
       )}
+
+      {/* ── Skipped outputs notice ──────────────────────────────────── */}
+      {skippedCount > 3 && !calculating && (
+        <div className="bg-gray-50 border border-gray-200 rounded-lg p-2 text-gray-500 text-xs">
+          {skippedCount} outputs could not be computed (formula dependencies
+          unresolved).
+        </div>
+      )}
+
+      {/* ── Output groups ───────────────────────────────────────────── */}
+      {Array.from(groupedEntries.entries()).map(([group, groupItems]) => (
+        <div
+          key={group}
+          className="overflow-hidden rounded-lg border border-gray-200 shadow-sm"
+        >
+          {/* Group header */}
+          {groupedEntries.size > 1 && (
+            <div className="bg-gray-50 border-b border-gray-200 px-4 py-2">
+              <h4 className="text-xs font-semibold text-gray-500 uppercase tracking-wide">
+                {formatGroupName(group)}
+              </h4>
+            </div>
+          )}
+
+          <table className="w-full text-sm">
+            <thead>
+              <tr className="bg-gray-50 border-b border-gray-200">
+                <th className="text-left px-4 py-2.5 font-semibold text-gray-600">
+                  Output
+                </th>
+                <th className="text-right px-4 py-2.5 font-semibold text-gray-600">
+                  Value
+                </th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-gray-100">
+              {groupItems.map((entry) => {
+                const err = isErrorValue(entry.value);
+                return (
+                  <tr
+                    key={entry.key}
+                    className={
+                      entry.isPrimary
+                        ? err
+                          ? "bg-blue-50/40"
+                          : "bg-blue-50/60 font-medium"
+                        : err
+                          ? "bg-red-50/40"
+                          : "bg-white"
+                    }
+                  >
+                    <td className="px-4 py-2.5 text-gray-700">
+                      {entry.label}
+                    </td>
+                    <td
+                      className={`px-4 py-2.5 text-right tabular-nums ${
+                        err
+                          ? "text-red-400 italic"
+                          : entry.isPrimary
+                            ? "text-gray-900 font-semibold"
+                            : "text-gray-700"
+                      }`}
+                    >
+                      {formatValue(entry.value)}
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+      ))}
 
       {hasErrors && (
         <div className="bg-amber-50 border border-amber-200 rounded-lg p-3 text-amber-800 text-xs">
@@ -256,7 +295,7 @@ export default function PremiumResults({
 
       {refer && (
         <div className="bg-amber-50 border border-amber-200 rounded-lg p-3 text-amber-800 text-sm font-medium">
-          ⚠ This risk requires manual referral.
+          This risk requires manual referral.
         </div>
       )}
 

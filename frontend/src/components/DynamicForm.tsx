@@ -26,8 +26,20 @@ export default function DynamicForm({ raterId, schema }: Props) {
   const [calculating, setCalculating] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const debounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  // Guard against stale responses: only the latest request ID wins
-  const requestIdRef = useRef(0);
+  // AbortController to cancel in-flight requests — prevents race conditions
+  // where a slow response arrives after a newer request
+  const abortRef = useRef<AbortController | null>(null);
+
+  // ── Drag-and-drop: group overrides ─────────────────────────────────
+  // Maps field name → overridden group name (only for fields the user moved)
+  const [groupOverrides, setGroupOverrides] = useState<Record<string, string>>({});
+  const [draggedField, setDraggedField] = useState<string | null>(null);
+  const [dropTargetGroup, setDropTargetGroup] = useState<string | null>(null);
+
+  // Reset overrides when schema/rater changes
+  useEffect(() => {
+    setGroupOverrides({});
+  }, [raterId, schema]);
 
   // ── Split fields: rating inputs vs info-only ───────────────────────
   const { ratingFields, infoFields, grouped } = useMemo(() => {
@@ -37,10 +49,10 @@ export default function DynamicForm({ raterId, schema }: Props) {
       if (isRatingInput(f)) rating.push(f);
       else info.push(f);
     }
-    // Group rating fields
+    // Group rating fields — use overrides if user dragged a field
     const map = new Map<string, RaterField[]>();
     for (const f of rating) {
-      const group = f.group || "Rating Inputs";
+      const group = groupOverrides[f.name] || f.group || "Rating Inputs";
       if (!map.has(group)) map.set(group, []);
       map.get(group)!.push(f);
     }
@@ -49,7 +61,46 @@ export default function DynamicForm({ raterId, schema }: Props) {
       infoFields: info,
       grouped: Array.from(map.entries()),
     };
-  }, [schema]);
+  }, [schema, groupOverrides]);
+
+  // ── Drag-and-drop handlers ─────────────────────────────────────────
+  const handleDragStart = useCallback((fieldName: string) => {
+    setDraggedField(fieldName);
+  }, []);
+
+  const handleDragEnd = useCallback(() => {
+    setDraggedField(null);
+    setDropTargetGroup(null);
+  }, []);
+
+  const handleDragOverGroup = useCallback(
+    (e: React.DragEvent, groupName: string) => {
+      e.preventDefault();
+      e.dataTransfer.dropEffect = "move";
+      setDropTargetGroup(groupName);
+    },
+    [],
+  );
+
+  const handleDragLeaveGroup = useCallback(() => {
+    setDropTargetGroup(null);
+  }, []);
+
+  const handleDropOnGroup = useCallback(
+    (e: React.DragEvent, groupName: string) => {
+      e.preventDefault();
+      setDropTargetGroup(null);
+      if (draggedField) {
+        setGroupOverrides((prev) => ({ ...prev, [draggedField]: groupName }));
+        setDraggedField(null);
+      }
+    },
+    [draggedField],
+  );
+
+  const handleResetLayout = useCallback(() => {
+    setGroupOverrides({});
+  }, []);
 
   // ── Initialise form values from defaults ───────────────────────────
   useEffect(() => {
@@ -60,42 +111,55 @@ export default function DynamicForm({ raterId, schema }: Props) {
     setValues(defaults);
     setResult(null);
 
+    // Cancel any in-flight request
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+
     // Calculate with defaults to show initial premium
-    const myId = ++requestIdRef.current;
     setCalculating(true);
-    calculateDefaults(raterId)
+    calculateDefaults(raterId, controller.signal)
       .then((r) => {
-        if (requestIdRef.current !== myId) return; // stale
-        setResult(r);
-        setError(null);
+        if (!controller.signal.aborted) {
+          setResult(r);
+          setError(null);
+        }
       })
       .catch((e) => {
-        if (requestIdRef.current !== myId) return;
-        setError(e.message);
+        if (!controller.signal.aborted) {
+          if (e instanceof DOMException && e.name === "AbortError") return;
+          setError(e.message);
+        }
       })
       .finally(() => {
-        if (requestIdRef.current === myId) setCalculating(false);
+        if (!controller.signal.aborted) setCalculating(false);
       });
   }, [raterId, schema]);
 
   // ── Auto-recalculate on input change (debounced) ───────────────────
   const doCalculate = useCallback(
     (vals: Record<string, unknown>) => {
-      const myId = ++requestIdRef.current;
+      // Cancel any in-flight request
+      abortRef.current?.abort();
+      const controller = new AbortController();
+      abortRef.current = controller;
+
       setCalculating(true);
       setError(null);
-      calculate({ rater_id: raterId, inputs: vals })
+      calculate({ rater_id: raterId, inputs: vals }, controller.signal)
         .then((r) => {
-          if (requestIdRef.current !== myId) return; // stale
-          setResult(r);
-          setError(null);
+          if (!controller.signal.aborted) {
+            setResult(r);
+            setError(null);
+          }
         })
         .catch((e: unknown) => {
-          if (requestIdRef.current !== myId) return;
+          if (controller.signal.aborted) return;
+          if (e instanceof DOMException && e.name === "AbortError") return;
           setError(e instanceof Error ? e.message : String(e));
         })
         .finally(() => {
-          if (requestIdRef.current === myId) setCalculating(false);
+          if (!controller.signal.aborted) setCalculating(false);
         });
     },
     [raterId],
@@ -145,22 +209,73 @@ export default function DynamicForm({ raterId, schema }: Props) {
       <div className="grid grid-cols-1 lg:grid-cols-5 gap-6 items-start">
         {/* LEFT: Rating Inputs (3/5 width) */}
         <div className="lg:col-span-3 space-y-4">
+          {/* Reset layout button (shown when any fields have been moved) */}
+          {Object.keys(groupOverrides).length > 0 && (
+            <div className="flex justify-end">
+              <button
+                className="text-xs text-gray-400 hover:text-blue-600 underline"
+                onClick={handleResetLayout}
+              >
+                Reset field layout
+              </button>
+            </div>
+          )}
+
           {grouped.map(([group, fields]) => (
             <fieldset
               key={group}
-              className="bg-white border border-gray-200 rounded-lg p-4 shadow-sm"
+              className={`bg-white border rounded-lg p-4 shadow-sm transition-colors duration-150 ${
+                dropTargetGroup === group && draggedField
+                  ? "border-blue-400 bg-blue-50/40 ring-2 ring-blue-200"
+                  : "border-gray-200"
+              }`}
+              onDragOver={(e) => handleDragOverGroup(e, group)}
+              onDragLeave={handleDragLeaveGroup}
+              onDrop={(e) => handleDropOnGroup(e, group)}
             >
               <legend className="px-2 text-sm font-semibold text-gray-600 uppercase tracking-wide">
                 {group}
               </legend>
+              {dropTargetGroup === group && draggedField && (
+                <div className="text-xs text-blue-500 mb-2 font-medium">
+                  Drop here to move field into this section
+                </div>
+              )}
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 mt-2">
                 {fields.map((f) => (
-                  <FormField
+                  <div
                     key={f.name}
-                    field={f}
-                    value={values[f.name]}
-                    onChange={handleChange}
-                  />
+                    draggable
+                    onDragStart={(e) => {
+                      e.dataTransfer.effectAllowed = "move";
+                      e.dataTransfer.setData("text/plain", f.name);
+                      handleDragStart(f.name);
+                    }}
+                    onDragEnd={handleDragEnd}
+                    className={`cursor-grab active:cursor-grabbing rounded-md transition-all duration-150 ${
+                      draggedField === f.name
+                        ? "opacity-40 scale-95"
+                        : "hover:ring-1 hover:ring-gray-300"
+                    } ${
+                      groupOverrides[f.name]
+                        ? "ring-1 ring-blue-200 bg-blue-50/30"
+                        : ""
+                    }`}
+                    title="Drag to move to another section"
+                  >
+                    <div className="flex items-start gap-1">
+                      <span className="mt-2 text-gray-300 hover:text-gray-500 select-none text-xs flex-shrink-0">
+                        ⠿
+                      </span>
+                      <div className="flex-1 min-w-0">
+                        <FormField
+                          field={f}
+                          value={values[f.name]}
+                          onChange={handleChange}
+                        />
+                      </div>
+                    </div>
+                  </div>
                 ))}
               </div>
             </fieldset>
@@ -205,6 +320,7 @@ export default function DynamicForm({ raterId, schema }: Props) {
             {result ? (
               <PremiumResults
                 outputs={result.outputs}
+                outputFieldsMeta={result.output_fields_meta ?? []}
                 warnings={result.warnings}
                 refer={result.refer}
                 calculating={calculating}

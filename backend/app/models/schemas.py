@@ -107,6 +107,59 @@ class LLMAnalysisResult(BaseModel):
     analyzed: bool = False
 
 
+# ---------------------------------------------------------------------------
+# LLM Chain models (upload-time)
+# ---------------------------------------------------------------------------
+
+class OutputClassification(BaseModel):
+    """Classification of an output field as final, intermediate, or display."""
+    name: str
+    cell_ref: str = ""
+    sheet: str = ""
+    category: str = Field(default="final", description="One of: final, intermediate, display")
+    reasoning: str = ""
+
+
+class FormulaTranslation(BaseModel):
+    """An LLM-translated Python expression for an unsupported Excel formula."""
+    output_name: str
+    cell_ref: str = ""
+    original_formula: str = ""
+    python_expression: str = ""
+    dependencies: list[str] = Field(default_factory=list)
+    confidence: float = Field(default=0.0, ge=0.0, le=1.0)
+    validated: bool = False
+    validation_error: Optional[str] = None
+
+
+class DependencyInfo(BaseModel):
+    """Dependency information for one output field."""
+    direct_dependencies: list[str] = Field(default_factory=list)
+    all_input_dependencies: list[str] = Field(default_factory=list)
+    formula_chain: list[str] = Field(default_factory=list)
+
+
+class ChainResult(BaseModel):
+    """Bundled result of the 3-step LLM chain executed at upload time."""
+    output_classifications: list[OutputClassification] = Field(default_factory=list)
+    dependency_graph: dict[str, DependencyInfo] = Field(default_factory=dict)
+    formula_translations: list[FormulaTranslation] = Field(default_factory=list)
+    chain_executed: bool = False
+    chain_errors: list[str] = Field(default_factory=list)
+
+
+class CalculationMetadata(BaseModel):
+    """Per-rater calculation hints saved alongside schema.json."""
+    final_output_keys: list[str] = Field(default_factory=list, description="Cell keys for final premium outputs only")
+    final_output_names: list[str] = Field(default_factory=list, description="Field names of final premium outputs")
+    intermediate_output_names: list[str] = Field(default_factory=list, description="Field names of intermediate outputs")
+    display_output_names: list[str] = Field(default_factory=list, description="Field names worth showing as breakdown")
+    formula_translations: list[FormulaTranslation] = Field(default_factory=list)
+    dependency_graph: dict[str, DependencyInfo] = Field(default_factory=dict)
+    default_validation_passed: bool = False
+    default_validation_mismatches: list[str] = Field(default_factory=list)
+
+
 class RaterSchema(BaseModel):
     """
     The canonical JSON API schema for a parsed rater workbook.
@@ -130,10 +183,20 @@ class CalculationRequest(BaseModel):
     inputs: dict[str, Any]
 
 
+class OutputFieldMeta(BaseModel):
+    """Metadata for one output field returned alongside calculation results."""
+    name: str
+    label: str
+    group: str = "General"
+    order: int = 0
+    field_type: str = "number"
+
+
 class CalculationResult(BaseModel):
     """Response payload: computed premium outputs."""
     rater_id: str
     outputs: dict[str, Any]
+    output_fields_meta: list[OutputFieldMeta] = Field(default_factory=list, description="Output field metadata for display")
     warnings: list[str] = Field(default_factory=list)
     refer: bool = False
 

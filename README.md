@@ -1,4 +1,4 @@
-# Dynamic Insurance Rater UI
+# Cogitate Rater Engine
 
 > A configuration-driven system that accepts **any Excel-based insurance rater workbook**,
 > automatically parses its structure, and generates a dynamic web form for premium calculation.
@@ -19,7 +19,8 @@ python -m venv .venv
 .venv\Scripts\activate        # Windows
 # source .venv/bin/activate   # Mac/Linux
 
-pip install -r requirements.txt
+pip install fastapi uvicorn python-multipart openpyxl formulas pydantic numpy
+pip install langchain-core langchain-google-genai  # optional, for LLM analysis
 uvicorn app.main:app --reload --port 8000
 ```
 API available at `http://localhost:8000` — Swagger docs at `http://localhost:8000/docs`
@@ -58,34 +59,46 @@ UI available at `http://localhost:5173`
 │   ├── ARCHITECTURE.md                # System architecture, data flow, component design
 │   ├── IMPLEMENTATION_PLAN.md         # Phase-by-phase build plan with specs
 │   ├── SCHEMA_SPEC.md                 # JSON schema contract between backend & frontend
-│   └── sample rater inputs/           # 4 sample Excel rater files
+│   ├── LANGCHAIN_INTEGRATION.md       # LLM integration design document
+│   └── sample rater inputs/           # 4 sample Excel rater files (reference only)
 │
 ├── backend/                           # Python FastAPI backend
+│   ├── .env                           # Environment variables (LLM keys, etc.)
 │   ├── app/
 │   │   ├── main.py                    # FastAPI app + CORS + router registration
-│   │   ├── config.py                  # Configuration (paths, limits)
-│   │   ├── models/schemas.py          # Pydantic data models
+│   │   ├── config.py                  # Configuration (paths, limits, LLM settings)
+│   │   ├── models/schemas.py          # Pydantic data models (incl. LLM result types)
 │   │   ├── services/
 │   │   │   ├── excel_parser.py        # Two-phase Excel parsing pipeline
-│   │   │   ├── calculation_engine.py  # Premium calculation (openpyxl + formulas)
-│   │   │   ├── schema_generator.py    # Enriched schema generation
-│   │   │   └── rater_store.py         # File-based rater storage
-│   │   ├── routers/                   # API endpoints (upload, calculate, schema)
-│   │   └── langchain_agent/           # Optional AI-assisted parsing
-│   └── tests/                         # Parser, calculation, and API tests
+│   │   │   ├── calculation_engine.py  # Premium calculation (formulas library)
+│   │   │   ├── schema_generator.py    # Enriched schema generation + LLM merge
+│   │   │   ├── rater_store.py         # File-based rater storage
+│   │   │   ├── llm_analyzer.py        # One-time LLM schema analysis at upload
+│   │   │   ├── llm_chain.py           # 3-step upload-time LLM chain (output classification, dependency graph, formula translation)
+│   │   │   ├── formula_runtime.py     # AST-safe Python expression executor for LLM-translated formulas
+│   │   │   └── guardrails.py          # Input/output validation for LLM calls
+│   │   └── routers/                   # API endpoints (upload, calculate, schema)
+├── data/raters/                   # Uploaded rater storage (created at runtime)
+│   │       │   ├── schema.json            # Parsed RaterSchema
+│   │       │   ├── metadata.json          # Upload timestamp and rater name
+│   │       │   └── calculation_metadata.json  # LLM chain output: final outputs, translations (optional)
+│   └── tests/
 │
-├── frontend/                          # React + TypeScript + Tailwind
+├── frontend/                          # React 19 + TypeScript + Tailwind CSS 4
 │   └── src/
-│       ├── types/rater.ts             # TypeScript interfaces
-│       ├── api/client.ts              # Backend API client
+│       ├── types.ts                   # TypeScript interfaces matching backend models
+│       ├── api.ts                     # Backend API client (native fetch + retry)
 │       ├── components/
 │       │   ├── FileUpload.tsx         # Drag-and-drop file upload
 │       │   ├── DynamicForm.tsx        # Schema-driven form generator
 │       │   ├── FormField.tsx          # Individual field renderer
-│       │   ├── FieldGroup.tsx         # Collapsible field groups
 │       │   ├── PremiumResults.tsx     # Premium output display
 │       │   └── RaterSelector.tsx      # Rater picker dropdown
 │       └── App.tsx                    # Main layout
+│
+├── test_api.py                        # API integration tests
+├── test_all_raters.py                 # Batch test all sample raters
+└── bench_calc.py                      # Calculation benchmarking
 ```
 
 ---
@@ -112,10 +125,13 @@ match the Excel to within rounding tolerance (±$0.01).
 
 | Method | Path | Description |
 |--------|------|-------------|
-| POST | `/api/upload` | Upload an Excel rater file, returns parsed schema |
+| POST | `/api/upload` | Upload an Excel rater file; returns schema immediately, LLM enrichment + model preload run in background |
 | GET | `/api/raters` | List all uploaded raters |
+| DELETE | `/api/raters/{rater_id}` | Delete an uploaded rater and all related data |
 | GET | `/api/schema/{rater_id}` | Get the parsed schema for a specific rater |
-| POST | `/api/calculate` | Calculate premiums given input values |
+| POST | `/api/calculate` | Calculate premiums given input values; response includes `output_fields_meta` for display ordering |
+| POST | `/api/calculate/defaults` | Calculate with workbook defaults (no overrides) |
+| GET | `/health` | Health check endpoint |
 
 See Swagger docs at `/docs` for full request/response schemas.
 
@@ -147,10 +163,10 @@ If you're continuing development (or are an AI agent picking up this project):
 
 | Component | Technology |
 |-----------|-----------|
-| Backend | Python 3.11+, FastAPI, openpyxl, formulas |
-| Frontend | React 18, TypeScript, Tailwind CSS, Vite |
+| Backend | Python 3.11+, FastAPI, openpyxl, formulas, numpy |
+| Frontend | React 19, TypeScript ~5.9, Tailwind CSS 4, Vite 8 |
 | Data Models | Pydantic v2 |
-| AI (optional) | LangChain, LangGraph |
+| LLM Analysis (optional) | LangChain Core, Google Gemini / OpenAI (parse-time only) |
 
 ---
 
@@ -160,6 +176,31 @@ If you're continuing development (or are an AI agent picking up this project):
 - **No external data**: The system never uses internet lookups or hardcoded rates
 - **Missing data handling**: If required data isn't in the Excel, the system returns "Insufficient data" warnings
 - **Formula accuracy**: Outputs are validated against Excel's own calculated values
+
+### LLM Analysis (Upload-Time Only)
+
+Two complementary LLM layers run **once at upload** — no LLM calls happen during premium calculation:
+
+| Layer | File | What it does |
+|-------|------|-------------|
+| Schema Analyzer | `llm_analyzer.py` | Classifies input fields as rating-relevant vs informational; suggests field groupings |
+| 3-Step Chain | `llm_chain.py` | Step 1: classifies outputs as final/intermediate/display; Step 2: builds input→output dependency graph; Step 3: translates unsupported Excel formulas (OFFSET+MATCH) to validated Python expressions |
+
+The 3-step chain results are saved to `calculation_metadata.json` alongside `schema.json`.
+At runtime, LLM-translated Python formulas are executed by `formula_runtime.py` via a safe AST-based evaluator — no `eval()` or `exec()`.
+
+Environment variables (`.env` in `backend/`):
+
+```env
+LLM_PROVIDER=google           # or "openai"
+LLM_API_KEY=your-api-key
+LLM_MODEL_GOOGLE=gemini-2.0-flash
+LLM_ENABLED=true              # set false to skip both LLM layers
+CHAIN_ENABLED=true            # set false to skip the 3-step chain only
+FORMULA_TRANSLATION_MIN_CONFIDENCE=0.7   # discard translations below this score
+VALIDATION_TOLERANCE=0.01     # max relative error for formula validation (1%)
+HEAVY_SHEET_FORMULA_THRESHOLD=500        # freeze sheets with more formula cells than this
+```
 
 ---
 
