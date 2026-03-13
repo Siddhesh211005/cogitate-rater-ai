@@ -7,6 +7,7 @@ import PremiumResults from "./PremiumResults";
 interface Props {
   raterId: string;
   schema: RaterSchema;
+  visibleFields?: string[];
 }
 
 /**
@@ -19,7 +20,7 @@ function isRatingInput(field: RaterField): boolean {
   return field.impacts_output !== false;
 }
 
-export default function DynamicForm({ raterId, schema }: Props) {
+export default function DynamicForm({ raterId, schema, visibleFields }: Props) {
   // ── State ──────────────────────────────────────────────────────────
   const [values, setValues] = useState<Record<string, unknown>>({});
   const [result, setResult] = useState<CalculationResult | null>(null);
@@ -46,6 +47,8 @@ export default function DynamicForm({ raterId, schema }: Props) {
     const rating: RaterField[] = [];
     const info: RaterField[] = [];
     for (const f of schema.input_fields) {
+      // If visibleFields is set, skip fields not in the list
+      if (visibleFields && !visibleFields.includes(f.name)) continue;
       if (isRatingInput(f)) rating.push(f);
       else info.push(f);
     }
@@ -61,7 +64,7 @@ export default function DynamicForm({ raterId, schema }: Props) {
       infoFields: info,
       grouped: Array.from(map.entries()),
     };
-  }, [schema, groupOverrides]);
+  }, [schema, groupOverrides, visibleFields]);
 
   // ── Drag-and-drop handlers ─────────────────────────────────────────
   const handleDragStart = useCallback((fieldName: string) => {

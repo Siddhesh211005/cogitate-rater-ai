@@ -56,6 +56,9 @@ for fname in sorted(files):
         if calc['warnings']:
             print(f"  WARNINGS: {calc['warnings'][:3]}")
     else:
-        print(f"  CALCULATE FAILED: {resp2.status_code} - {resp2.json()}")
+        try:
+            print(f"  CALCULATE FAILED: {resp2.status_code} - {resp2.json()}")
+        except Exception:
+            print(f"  CALCULATE FAILED: {resp2.status_code} - {resp2.text[:200]}")
 
     print()

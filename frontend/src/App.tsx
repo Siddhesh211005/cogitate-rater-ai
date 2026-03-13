@@ -2,7 +2,7 @@ import { useCallback, useState } from "react";
 import type { RaterSchema } from "./types";
 import { fetchSchema } from "./api";
 import FileUpload from "./components/FileUpload";
-import DynamicForm from "./components/DynamicForm";
+import RaterWorkspace from "./components/RaterWorkspace";
 
 // ── Types ────────────────────────────────────────────────────────────────────
 
@@ -225,7 +225,7 @@ function App() {
             key={r.raterId}
             style={{ display: activeTab === r.raterId ? "block" : "none" }}
           >
-            <DynamicForm raterId={r.raterId} schema={r.schema} />
+            <RaterWorkspace raterId={r.raterId} schema={r.schema} />
           </div>
         ))}
       </main>

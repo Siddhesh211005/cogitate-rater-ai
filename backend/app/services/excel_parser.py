@@ -257,6 +257,11 @@ class ExcelRaterParser:
         self._lookup_tables: list[LookupTable] = []
         self._formula_mappings: list[FormulaMapping] = []
         self._sheet_infos: list[SheetInfo] = []
+        # Table structure detection (populated by _detect_table_structures)
+        # {sheet_name: {row_num: {col_num: header_text}}}
+        self._table_headers: dict[str, dict[int, dict[int, str]]] = {}
+        # {sheet_name: set(row_nums in table body)}
+        self._table_body_rows: dict[str, set[int]] = {}
 
     # ── Phase 1: Inspect ─────────────────────────────────────────────────
 
@@ -378,6 +383,7 @@ class ExcelRaterParser:
             self.inspect()
 
         self._extract_named_range_fields()
+        self._detect_table_structures()         # FIX 4: detect tabular layouts
         self._extract_label_value_fields()
         self._extract_empty_input_cells()  # FIX 3: Detect empty cells referenced by formulas
         self._extract_lookup_tables()
@@ -497,6 +503,97 @@ class ExcelRaterParser:
                         group=self._guess_group(label, info["sheet"]),
                     ))
 
+    # ── Table structure detection ─────────────────────────────────────────
+
+    def _detect_table_structures(self):
+        """
+        Detect tabular structures (header row + data rows) in workbook sheets.
+
+        A header row has 4+ text-only cells spanning 4+ columns — e.g. the
+        Oakbridge rater row 8: "Coverage No | Coverage Type | Item Description
+        | Location # | EXPIRING RISK LIMIT | …".
+
+        Data rows (table body) follow the header until 2+ consecutive empty
+        rows.  During label-value extraction, header rows are skipped entirely
+        and text-valued pairs in body rows are rejected (they are descriptors
+        like "Dwelling", not real inputs).
+
+        Populates:
+          self._table_headers  — {sheet: {row: {col: text}}}
+          self._table_body_rows — {sheet: set(row_nums)}
+        """
+        primary_cluster = self._get_primary_cluster_sheets()
+        _SCAN_ROLES = (SheetRole.INPUT, SheetRole.OUTPUT, SheetRole.CALCULATION)
+
+        for si in self._sheet_infos:
+            if si.role not in _SCAN_ROLES:
+                continue
+            if primary_cluster is not None and si.sheet_name not in primary_cluster:
+                continue
+
+            ws = self.wb[si.sheet_name]
+            max_row = min(si.row_count, 200)
+            max_col = min(si.col_count, 20)
+
+            sheet_headers: dict[int, dict[int, str]] = {}
+            sheet_body: set[int] = set()
+
+            all_rows = list(ws.iter_rows(
+                min_row=1, max_row=max_row,
+                min_col=1, max_col=max_col,
+            ))
+
+            # Pass 1: detect header rows (4+ text cells spanning 4+ columns)
+            # A real header row is MOSTLY text — at most 1 non-text cell.
+            # Additionally, the text cells must have at least 4 CONSECUTIVE
+            # columns to avoid false positives from data rows with scattered
+            # text (e.g. "Coverage I" + "Medical Payments" + "Included" x 2).
+            for r_idx, row in enumerate(all_rows, start=1):
+                text_cells: dict[int, str] = {}
+                non_text_count = 0
+                for c_idx, cell in enumerate(row, start=1):
+                    if cell.value is None:
+                        continue
+                    if (isinstance(cell.value, str)
+                            and not _is_formula(cell)
+                            and len(str(cell.value).strip()) > 1):
+                        text_cells[c_idx] = str(cell.value).strip()
+                    else:
+                        non_text_count += 1
+                if len(text_cells) >= 4 and non_text_count <= 1:
+                    # Check for 4+ consecutive text columns
+                    sorted_cols = sorted(text_cells.keys())
+                    max_consec = 1
+                    cur_consec = 1
+                    for k in range(1, len(sorted_cols)):
+                        if sorted_cols[k] == sorted_cols[k - 1] + 1:
+                            cur_consec += 1
+                            if cur_consec > max_consec:
+                                max_consec = cur_consec
+                        else:
+                            cur_consec = 1
+                    if max_consec >= 4:
+                        sheet_headers[r_idx] = text_cells
+
+            # Pass 2: mark table body rows (from header+1 until 2 empty rows)
+            for hr in sorted(sheet_headers.keys()):
+                empty_streak = 0
+                for r_idx in range(hr + 1, len(all_rows) + 1):
+                    row = all_rows[r_idx - 1]
+                    non_empty = sum(1 for c in row if c.value is not None)
+                    if non_empty == 0:
+                        empty_streak += 1
+                        if empty_streak >= 2:
+                            break
+                    else:
+                        empty_streak = 0
+                        sheet_body.add(r_idx)
+
+            if sheet_headers:
+                self._table_headers[si.sheet_name] = sheet_headers
+            if sheet_body:
+                self._table_body_rows[si.sheet_name] = sheet_body
+
     # ── Label/value pair extraction (fallback for sheets without Xinput) ──
 
     def _extract_label_value_fields(self):
@@ -549,8 +646,21 @@ class ExcelRaterParser:
             )
             order = 0
 
-            for row in ws.iter_rows(min_row=1, max_row=min(si.row_count, 200),
-                                     min_col=1, max_col=min(si.col_count, 12)):
+            # Get table structure info for this sheet
+            _sheet_headers = self._table_headers.get(si.sheet_name, {})
+            _sheet_body = self._table_body_rows.get(si.sheet_name, set())
+
+            for r_num, row in enumerate(
+                ws.iter_rows(min_row=1, max_row=min(si.row_count, 200),
+                             min_col=1, max_col=min(si.col_count, 12)),
+                start=1,
+            ):
+                # Skip detected header rows entirely
+                if r_num in _sheet_headers:
+                    continue
+                # Flag: is this row part of a table body?
+                is_table_body_row = r_num in _sheet_body
+
                 for i, cell in enumerate(row):
                     if cell.value is None or _is_formula(cell):
                         continue
@@ -586,7 +696,13 @@ class ExcelRaterParser:
                     if _is_garbage_field(slug, label_text, computed_val):
                         continue
 
+                    # FIX 4: In table body rows, reject text→text pairs
+                    # (descriptors like "Dwelling", "#1", not real inputs)
                     is_formula = _is_formula(val_cell)
+                    if (is_table_body_row and not is_formula
+                            and isinstance(computed_val, str)):
+                        continue
+
                     options = self._find_options_for_cell(si.sheet_name, val_cell.coordinate)
                     ft = _guess_field_type(computed_val, options)
 
@@ -692,8 +808,6 @@ class ExcelRaterParser:
             
             # Extract same-sheet bare cell references (e.g. C27 in VLOOKUP(C27,...))
             # These are refs on the same sheet as the output formula, without a Sheet! prefix.
-            # Only extract refs that appear as VLOOKUP/HLOOKUP/INDEX first argument
-            # to avoid false positives from column/row labels.
             if f.sheet and f.sheet in input_sheets:
                 # Match VLOOKUP(C27,...) or VLOOKUP($C$27,...)
                 bare_vlookup_refs = re.findall(
@@ -707,7 +821,62 @@ class ExcelRaterParser:
                         if norm_key not in referenced_cells:
                             referenced_cells[norm_key] = (f.sheet, f"{col}{row_num}", set())
                         referenced_cells[norm_key][2].add(f.name)
-        
+
+                # FIX 5: Also capture general bare cell references in
+                # arithmetic expressions (e.g. E9 in =E9*103%).  Exclude
+                # references that are range endpoints (A1:B2) by filtering
+                # out matches adjacent to a colon.
+                bare_arith_refs = re.findall(
+                    r"(?<![\w:!])\$?([A-Z]{1,3})\$?(\d{1,7})(?![\w:])",
+                    formula_str,
+                )
+                for col, row_num in bare_arith_refs:
+                    norm_key = f"{f.sheet}!{col}{row_num}".upper()
+                    if norm_key not in existing_input_cells:
+                        if norm_key not in referenced_cells:
+                            referenced_cells[norm_key] = (f.sheet, f"{col}{row_num}", set())
+                        referenced_cells[norm_key][2].add(f.name)
+
+        # FIX 5b: Scan formula cells in table body rows of INPUT sheets
+        # that may not be in _output_fields (e.g., intermediate formulas
+        # with garbage labels like F9 = "=E9*103%").
+        for si in self._sheet_infos:
+            if si.role != SheetRole.INPUT:
+                continue
+            if si.sheet_name not in input_sheets:
+                continue
+            body_rows = self._table_body_rows.get(si.sheet_name, set())
+            if not body_rows:
+                continue
+            ws_scan = self.wb[si.sheet_name]
+            for r_num, row in enumerate(
+                ws_scan.iter_rows(
+                    min_row=1, max_row=min(si.row_count, 200),
+                    min_col=1, max_col=min(si.col_count, 20),
+                ),
+                start=1,
+            ):
+                if r_num not in body_rows:
+                    continue
+                for cell in row:
+                    if not _is_formula(cell):
+                        continue
+                    formula_str = str(cell.value)
+                    bare_refs = re.findall(
+                        r"(?<![\w:!])\$?([A-Z]{1,3})\$?(\d{1,7})(?![\w:])",
+                        formula_str,
+                    )
+                    for col, rn in bare_refs:
+                        norm_key = f"{si.sheet_name}!{col}{rn}".upper()
+                        if norm_key not in existing_input_cells:
+                            if norm_key not in referenced_cells:
+                                referenced_cells[norm_key] = (
+                                    si.sheet_name, f"{col}{rn}", set()
+                                )
+                            referenced_cells[norm_key][2].add(
+                                f"table_body_{r_num}"
+                            )
+
         # For each referenced empty cell, try to create an input field
         order_offset = max((f.order for f in self._input_fields), default=0) + 1
         
@@ -715,8 +884,7 @@ class ExcelRaterParser:
             
             try:
                 ws = self.wb[sheet_name]
-                wb_data = self._get_wb_data()
-                ws_data = wb_data[sheet_name] if wb_data else None
+                ws_data = self.wb_data[sheet_name]
                 cell = ws[cell_ref]
                 cell_data = ws_data[cell_ref] if ws_data else None
                 
@@ -727,36 +895,80 @@ class ExcelRaterParser:
                 # Get the cell's value (may be None/empty - that's OK)
                 computed_val = cell_data.value
                 
-                # Look for a label to the left
-                col_idx = cell.column - 1  # 0-indexed column to the left
-                row_idx = cell.row
+                # Look for a label — prefer column header for tabular data
+                # Parse row/col from cell_ref for safety (read-only cells)
+                _ref_match = re.match(r"([A-Z]+)(\d+)", cell_ref)
+                if not _ref_match:
+                    continue
+                col_idx = sum(
+                    (ord(c) - 64) * (26 ** i)
+                    for i, c in enumerate(reversed(_ref_match.group(1)))
+                )
+                row_idx = int(_ref_match.group(2))
                 label_text = None
-                
-                # Check up to 3 cells to the left for a label
-                for offset in range(1, 4):
-                    if col_idx - offset + 1 < 1:
-                        break
-                    label_cell = ws.cell(row=row_idx, column=col_idx - offset + 1)
-                    if label_cell.value and isinstance(label_cell.value, str):
-                        potential_label = str(label_cell.value).strip()
-                        # Labels typically end with : or ? or are short descriptive text
-                        if (potential_label.endswith(":") or potential_label.endswith("?")
-                                or (len(potential_label) < 60 and not potential_label.startswith("="))):
-                            label_text = potential_label
+                row_context = None   # extra context from structural columns
+
+                # FIX 5: If the cell is in a table body, use the column
+                # header as the primary label and row descriptor as context.
+                sheet_headers = self._table_headers.get(sheet_name, {})
+                sheet_body = self._table_body_rows.get(sheet_name, set())
+                if row_idx in sheet_body and sheet_headers:
+                    # Find the nearest header row above this cell
+                    header_row = max(
+                        (hr for hr in sheet_headers if hr < row_idx),
+                        default=None,
+                    )
+                    if header_row and col_idx in sheet_headers[header_row]:
+                        label_text = sheet_headers[header_row][col_idx]
+                        # Gather row context from structural columns (A, B)
+                        ctx_parts = []
+                        for ctx_col in range(1, min(col_idx, 4)):
+                            try:
+                                ctx_cell = ws.cell(row=row_idx, column=ctx_col)
+                                if ctx_cell.value and isinstance(ctx_cell.value, str):
+                                    ctx_parts.append(str(ctx_cell.value).strip())
+                            except Exception:
+                                pass
+                        if ctx_parts:
+                            row_context = " ".join(ctx_parts)
+
+                # Fallback: check up to 3 cells to the left for a label
+                if not label_text:
+                    for offset in range(1, 4):
+                        check_col = col_idx - offset
+                        if check_col < 1:
                             break
+                        label_cell = ws.cell(row=row_idx, column=check_col)
+                        if label_cell.value and isinstance(label_cell.value, str):
+                            potential_label = str(label_cell.value).strip()
+                            if (potential_label.endswith(":") or potential_label.endswith("?")
+                                    or (len(potential_label) < 60
+                                        and not potential_label.startswith("="))):
+                                label_text = potential_label
+                                break
                 
                 if not label_text:
                     # No label found - skip this cell
                     continue
                 
-                # Create a slug from the label
-                slug = _slugify(_clean_label(label_text))
+                # Build final label with row context for uniqueness
+                if row_context:
+                    full_label = f"{row_context} - {_clean_label(label_text)}"
+                else:
+                    full_label = _clean_label(label_text)
+
+                # Create a slug from the full label
+                slug = _slugify(full_label)
                 if not slug or len(slug) < 3:
                     continue
                 
                 # Skip if this name already exists
                 if any(f.name == slug for f in self._input_fields):
-                    continue
+                    # Append row number for repeating-group uniqueness
+                    slug = f"{slug}_row_{row_idx}"
+                    full_label = f"{full_label} (Row {row_idx})"
+                    if any(f.name == slug for f in self._input_fields):
+                        continue
                 
                 # Skip garbage fields
                 if _is_garbage_field(slug, label_text, computed_val):
@@ -776,7 +988,7 @@ class ExcelRaterParser:
                 # Add the input field
                 self._input_fields.append(RaterField(
                     name=slug,
-                    label=_clean_label(label_text),
+                    label=full_label,
                     field_type=ft,
                     default_value=default_val,
                     options=[],
