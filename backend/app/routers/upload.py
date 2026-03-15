@@ -64,6 +64,14 @@ async def upload_rater(file: UploadFile = File(...)):
 
     # ── Background: LLM enrichment + model pre-load ──────────────────
     def _background_work():
+        # Pre-load the Excel model FIRST so calculations work immediately.
+        # LLM enrichment is optional and should never block the model.
+        try:
+            engine.load_model(rater_id, wb_path)
+            logger.info("Pre-loaded Excel model for rater %s", rater_id)
+        except Exception as exc:
+            logger.warning("Background model pre-load failed for %s: %s", rater_id, exc, exc_info=True)
+
         try:
             generator.run_llm_enrichment(schema, wb_path)
             # Re-save schema with LLM enrichments
@@ -71,12 +79,6 @@ async def upload_rater(file: UploadFile = File(...)):
             logger.info("Background LLM enrichment done for rater %s", rater_id)
         except Exception as exc:
             logger.warning("Background LLM enrichment failed for %s: %s", rater_id, exc)
-
-        try:
-            engine.load_model(rater_id, wb_path)
-            logger.info("Pre-loaded Excel model for rater %s", rater_id)
-        except Exception as exc:
-            logger.warning("Background model pre-load failed for %s: %s", rater_id, exc)
 
     threading.Thread(target=_background_work, daemon=True).start()
 

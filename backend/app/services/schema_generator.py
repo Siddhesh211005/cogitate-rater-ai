@@ -62,6 +62,19 @@ _INTERNAL_NAME_PATTERNS = re.compile(
     r"|^selection$"
 , re.IGNORECASE)
 
+# ── Keywords for fields that are always rating inputs ────────────────
+# These override Rule 5 (formula dependency analysis) because the simple
+# regex-based dependency extraction often misses indirect references
+# (cross-sheet lookups, VLOOKUP, INDEX/MATCH, etc.).
+_RATING_INPUT_KEYWORDS = {
+    "age", "sex", "smoking", "maturity_age", "maturity age",
+    "sum_assured", "sum assured", "sum_insured", "sum insured",
+    "premium_target", "premium target", "premium_mode", "premium mode",
+    "issue_age", "issue age", "policy_term", "policy term",
+    "benefit_term", "benefit term", "payment_term", "payment term",
+    "coverage", "deductible", "limit", "territory",
+}
+
 
 class SchemaGenerator:
     """Produce an enriched RaterSchema from an Excel file."""
@@ -459,6 +472,13 @@ class SchemaGenerator:
             # --- Rule 4: Default is a very long descriptive string ---
             if isinstance(field.default_value, str) and len(field.default_value) > 80:
                 field.impacts_output = False
+                continue
+
+            # --- Rule 4b: Known rating-input keywords override Rule 5 ---
+            # Fields like "age", "sex", "smoking" are almost always rating
+            # inputs; the dependency regex often misses indirect refs.
+            if any(kw in name_lower or kw in label_lower for kw in _RATING_INPUT_KEYWORDS):
+                field.impacts_output = True
                 continue
 
             # --- Rule 5: Formula dependency analysis (only if reliable) ---

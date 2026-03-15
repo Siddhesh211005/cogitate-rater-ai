@@ -34,8 +34,8 @@ async function fetchWithRetry(
   for (let attempt = 0; attempt <= retries; attempt++) {
     try {
       const res = await fetch(input, init);
-      // Retry on 502/503/504 (proxy/gateway errors from Vite or server overload)
-      if (res.status >= 502 && res.status <= 504 && attempt < retries) {
+      // Retry on 500/502/503/504 (server errors from model loading, gateway errors)
+      if (res.status >= 500 && res.status <= 504 && attempt < retries) {
         await delay(RETRY_DELAYS[attempt] ?? 4000);
         continue;
       }
@@ -104,7 +104,7 @@ export async function calculateDefaults(
     {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ rater_id: raterId, inputs: {} }),
+      body: JSON.stringify({ rater_id: raterId, inputs: [{}] }),
       signal,
     },
     MAX_RETRIES + 1,

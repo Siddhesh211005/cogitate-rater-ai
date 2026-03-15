@@ -178,9 +178,14 @@ class RaterSchema(BaseModel):
 
 
 class CalculationRequest(BaseModel):
-    """Request payload: user inputs to calculate premiums."""
+    """Request payload: user inputs to calculate premiums.
+    
+    ``inputs`` is an array of objects — each object is a set of key-value
+    pairs.  Most raters use a single object; raters like Oakbridge may
+    supply multiple input sets.
+    """
     rater_id: str
-    inputs: dict[str, Any]
+    inputs: list[dict[str, Any]]
 
 
 class OutputFieldMeta(BaseModel):

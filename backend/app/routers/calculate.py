@@ -8,6 +8,7 @@ POST /api/calculate/defaults  — return default outputs (no overrides).
 from __future__ import annotations
 
 import logging
+from typing import Any
 
 from fastapi import APIRouter, HTTPException
 
@@ -40,12 +41,17 @@ def calculate(req: CalculationRequest):
     except FileNotFoundError:
         raise HTTPException(404, f"Workbook not found for rater {req.rater_id}")
 
+    # Merge the array-of-objects inputs into a single flat dict for the engine.
+    merged_inputs: dict[str, Any] = {}
+    for obj in req.inputs:
+        merged_inputs.update(obj)
+
     # Calculate
     try:
         result = engine.calculate(
             rater_id=req.rater_id,
             schema=schema,
-            user_inputs=req.inputs,
+            user_inputs=merged_inputs,
             workbook_path=wb_path,
         )
     except Exception as e:
@@ -62,5 +68,5 @@ def calculate_defaults(req: CalculationRequest):
     no user overrides). Useful for populating the form initially.
     """
     # Same as calculate but with empty inputs
-    req.inputs = {}
+    req.inputs = [{}]
     return calculate(req)

@@ -480,6 +480,14 @@ class CalculationEngine:
                 rater_id,
             )
             event.wait(timeout=300)  # up to 5 min for very large workbooks
+            # If the first loader failed, the model won't be present.
+            # Retry as the new first caller instead of returning empty-handed.
+            if rater_id not in self._models:
+                logger.warning(
+                    "Pre-load for rater %s failed — retrying load",
+                    rater_id,
+                )
+                return self.load_model(rater_id, workbook_path)
             return  # model should now be in self._models
 
         # We are the first caller: perform the load

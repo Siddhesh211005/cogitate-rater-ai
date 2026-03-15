@@ -149,7 +149,7 @@ export default function DynamicForm({ raterId, schema, visibleFields }: Props) {
 
       setCalculating(true);
       setError(null);
-      calculate({ rater_id: raterId, inputs: vals }, controller.signal)
+      calculate({ rater_id: raterId, inputs: [vals] }, controller.signal)
         .then((r) => {
           if (!controller.signal.aborted) {
             setResult(r);

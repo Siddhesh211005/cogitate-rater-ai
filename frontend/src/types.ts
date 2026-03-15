@@ -89,7 +89,7 @@ export interface UploadResponse {
 
 export interface CalculationRequest {
   rater_id: string;
-  inputs: Record<string, unknown>;
+  inputs: Record<string, unknown>[];
 }
 
 export interface OutputFieldMeta {
