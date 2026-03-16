@@ -85,6 +85,7 @@ export interface UploadResponse {
   rater_id: string;
   rater_name: string;
   schema: RaterSchema;
+  duplicate?: boolean;
 }
 
 export interface CalculationRequest {

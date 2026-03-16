@@ -1,49 +1,61 @@
-# Architecture Document
+# Architecture Document — V3
 
-> **Purpose**: Complete architecture reference for the Dynamic Insurance Rater UI project.  
-> Read `RATER_ANALYSIS.md` first for context on the Excel files this system processes.
+> **Purpose**: Complete architecture reference for the Cogitate Rater Engine V3.
 
 ---
 
 ## 1. System Overview
 
 ```
-┌─────────────────────────────────────────────────────────────────────┐
-│                        USER BROWSER                                 │
-│  ┌──────────────┐  ┌──────────────┐  ┌────────────────────────┐    │
-│  │ File Upload   │  │ Dynamic Form │  │ Premium Results Panel  │    │
-│  │ Component     │  │ (generated   │  │ (live-updating)        │    │
-│  │               │  │  from schema)│  │                        │    │
-│  └──────┬───────┘  └──────┬───────┘  └────────────┬───────────┘    │
-│         │                 │                        │                │
-└─────────┼─────────────────┼────────────────────────┼────────────────┘
-          │                 │                        │
-          ▼                 ▼                        ▲
-┌─────────────────────────────────────────────────────────────────────┐
-│                     FastAPI BACKEND                                  │
-│                                                                     │
-│  POST /api/upload          POST /api/calculate     GET /api/schema   │
-│       │                         │                       │           │
-│       ▼                         ▼                       ▼           │
-│  ┌──────────┐  ┌──────────────────────┐  ┌───────────────────┐     │
-│  │  Excel   │  │  Calculation Engine  │  │  Schema Registry  │     │
-│  │  Parser  │  │  (formulas library)  │  │  (in-memory/disk) │     │
-│  │  Service │  │                      │  │                   │     │
-│  └────┬─────┘  └──────────┬───────────┘  └─────────┬─────────┘     │
-│       │                   │                        │               │
-│       ▼                   ▼                        ▼               │
-│  ┌──────────────────────────────────────────────────────────┐      │
-│  │              Rater Store (workbook + schema cache)       │      │
-│  │              stored in: data/raters/<rater_id>/          │      │
-│  └──────────────────────────────────────────────────────────┘      │
-│                                                                     │
-│  Optional (parse-time only):                                        │
-│  ┌──────────────────────────────────────────────────────────┐      │
-│  │  LLM Schema Analyzer (llm_analyzer.py + guardrails.py)  │      │
-│  │  One-time at upload: field classification & dependency   │      │
-│  │  tracing via Google Gemini or OpenAI                     │      │
-│  └──────────────────────────────────────────────────────────┘      │
-└─────────────────────────────────────────────────────────────────────┘
+┌──────────────────────────────────────────────────────────────────────────────────┐
+│                              USER BROWSER                                        │
+│                                                                                  │
+│  ┌──────────────┐     ┌────────────────────────────┐                            │
+│  │ Splash Screen│     │  React Router (5 routes)   │                            │
+│  │ (animated)   │ ──► │  /          SplashScreen   │                            │
+│  └──────────────┘     │  /admin     AdminDashboard │                            │
+│                        │  /admin/rater/:id  Admin  │                            │
+│                        │  /client    ClientDashboard│                            │
+│                        │  /client/rater/:id Client │                            │
+│                        └────────────┬───────────────┘                            │
+│                                     │                                            │
+│  ┌──────────────────────────────────▼──────────────────────────────────┐        │
+│  │ ADMIN PATHWAY                   │ CLIENT PATHWAY                    │        │
+│  │  FileUpload (drag-drop)         │  RaterList (auto-refresh 15s)     │        │
+│  │  RaterList (full CRUD)          │  DynamicForm + PremiumResults     │        │
+│  │  InputFieldSelector (inline)    │  ⚙ toggle → InputFieldSelector   │        │
+│  │  DynamicForm + PremiumResults   │                                   │        │
+│  └──────────────────┬──────────────┴──────────────┬────────────────────┘        │
+└─────────────────────┼────────────────────────────── ┼───────────────────────────┘
+                      │   (fetch / REST)              │
+                      ▼                               ▼
+┌─────────────────────────────────────────────────────────────────────────────────┐
+│                              FastAPI BACKEND                                     │
+│                                                                                  │
+│  POST /api/upload (+ duplicate check)    GET /api/raters                        │
+│  DELETE /api/raters/{id}                 GET /api/schema/{id}                   │
+│  POST /api/calculate                     POST /api/calculate/defaults            │
+│                                                                                  │
+│  ┌──────────────┐  ┌───────────────────────┐  ┌──────────────────────────┐     │
+│  │ Excel Parser │  │  Calculation Engine   │  │  Schema Registry         │     │
+│  │ (openpyxl)   │  │  (formulas library)   │  │  (GET /api/schema/:id)  │     │
+│  └──────┬───────┘  └──────────┬────────────┘  └─────────────┬────────────┘     │
+│         │                     │                              │                  │
+│         └──────────┬──────────┘──────────────────────────────┘                  │
+│                    ▼                                                             │
+│  ┌──────────────────────────────────────────────────────────────────────┐       │
+│  │          Rater Store  — data/raters/<uuid>/                          │       │
+│  │          <original>.xlsx  |  schema.json  |  metadata.json           │       │
+│  │          (+ optional calculation_metadata.json for LLM chain output) │       │
+│  │          Survives server restarts. Models pre-loaded on startup.     │       │
+│  └──────────────────────────────────────────────────────────────────────┘       │
+│                                                                                  │
+│  Optional (upload-time background thread only):                                  │
+│  ┌──────────────────────────────────────────────────────────────────────┐       │
+│  │  LLM Layer 1 — llm_analyzer.py: field classification                │       │
+│  │  LLM Layer 2 — llm_chain.py: output classification + deps + formulas │       │
+│  └──────────────────────────────────────────────────────────────────────┘       │
+└─────────────────────────────────────────────────────────────────────────────────┘
 ```
 
 ---
@@ -52,15 +64,16 @@
 
 | Layer | Technology | Rationale |
 |-------|-----------|-----------|
-| **Frontend** | React 19 + TypeScript | Component-driven, excellent for dynamic form generation |
-| **Styling** | Tailwind CSS 4 | Rapid UI, utility-first, no custom CSS needed |
-| **State** | React hooks (useState/useCallback) | Simple enough for form state; no Redux needed |
-| **Backend** | Python 3.11+ FastAPI | Async, auto-docs (Swagger), Pydantic native |
-| **Excel Parsing** | openpyxl | Read formulas + computed values, named ranges, data validations |
-| **Calculation Engine** | formulas library | Compile Excel model, set inputs, recalculate, read outputs |
-| **Data Models** | Pydantic v2 | JSON schema generation, validation, serialization |
-| **LLM Analysis** | LangChain Core + Google Gemini / OpenAI | One-time at upload: field classification, dependency tracing |
-| **API Docs** | Auto-generated OpenAPI/Swagger | Comes free with FastAPI |
+| **Frontend** | React 19 + TypeScript | Component-driven, dynamic form generation |
+| **Routing** | React Router v6 | URL-based Admin/Client pathway separation |
+| **Styling** | Tailwind CSS 4 | Utility-first, no custom CSS needed |
+| **State** | React hooks (useState/useCallback) | Local state sufficient; no Redux needed |
+| **Backend** | Python 3.11+ FastAPI | Async, auto-docs, Pydantic native |
+| **Excel Parsing** | openpyxl | Named ranges, data validations, formulas |
+| **Calculation Engine** | formulas library | Compile Excel model, recalculate, read outputs |
+| **Data Models** | Pydantic v2 | JSON schema validation and serialization |
+| **LLM Analysis** | LangChain Core + Google Gemini / OpenAI | Upload-time only: field classification, formula translation |
+| **API Docs** | Auto-generated OpenAPI/Swagger | At `/docs` |
 
 ---
 
@@ -73,460 +86,364 @@ Cogitate-project-v2/
 ├── test_all_raters.py                 # Batch test all sample raters
 ├── bench_calc.py                      # Calculation benchmarking
 ├── docs/
-│   ├── RATER_ANALYSIS.md              # Detailed analysis of all 4 sample raters
 │   ├── ARCHITECTURE.md                # This file
-│   ├── IMPLEMENTATION_PLAN.md         # Phase-by-phase implementation plan
-│   ├── SCHEMA_SPEC.md                 # JSON schema specification
-│   ├── LANGCHAIN_INTEGRATION.md       # LLM integration design document
-│   └── sample rater inputs/           # 4 sample Excel files (reference only)
-│       ├── Homeowners Rater.xlsx
-│       ├── MPL Rater for Old Republic v2 updated.xlsx
-│       ├── PAR Model.xlsx
-│       └── Rater - Excess Follow Form v2024.1.xlsx
+│   ├── SCHEMA_SPEC.md                 # JSON schema & API contract
+│   └── LANGCHAIN_INTEGRATION.md       # LLM integration design
+│   └── sample rater inputs/           # 5 sample Excel rater files
 │
 ├── backend/
-│   ├── .env                           # Environment variables (LLM_API_KEY, etc.)
+│   ├── .env                           # LLM_API_KEY, LLM_PROVIDER, etc.
 │   ├── app/
-│   │   ├── __init__.py
-│   │   ├── main.py                    # FastAPI app entry point
-│   │   ├── config.py                  # Configuration (paths, limits, LLM settings)
-│   │   ├── models/
-│   │   │   ├── __init__.py
-│   │   │   └── schemas.py             # Pydantic models (incl. LLMAnalysisResult)
+│   │   ├── main.py                    # FastAPI app + startup model pre-loading
+│   │   ├── config.py                  # All configuration constants
+│   │   ├── models/schemas.py          # Pydantic models (UploadResponse.duplicate added)
 │   │   ├── services/
-│   │   │   ├── __init__.py
-│   │   │   ├── excel_parser.py        # ExcelRaterParser (2-phase inspect/extract)
-│   │   │   ├── calculation_engine.py  # Premium calculation via formulas library
-│   │   │   ├── schema_generator.py    # Schema enrichment + LLM result merging
-│   │   │   ├── rater_store.py         # File-based rater storage (save/load/list)
-│   │   │   ├── llm_analyzer.py        # One-time LLM schema analysis (Gemini/OpenAI)
-│   │   │   ├── llm_chain.py           # 3-step upload-time LLM chain (output classification → dependency graph → formula translation)
-│   │   │   ├── formula_runtime.py     # AST-safe Python executor for LLM-translated formulas
-│   │   │   └── guardrails.py          # Input/output validation for LLM calls
+│   │   │   ├── excel_parser.py        # 2-phase Excel parsing
+│   │   │   ├── calculation_engine.py  # 5-stage premium calculation pipeline
+│   │   │   ├── schema_generator.py    # Schema enrichment + LLM merge
+│   │   │   ├── rater_store.py         # File-system storage (+ find_by_filename)
+│   │   │   ├── llm_analyzer.py        # Upload-time LLM field classification
+│   │   │   ├── llm_chain.py           # 3-step upload-time LLM chain
+│   │   │   ├── formula_runtime.py     # AST-safe Python executor for translated formulas
+│   │   │   └── guardrails.py          # LLM output validation
 │   │   └── routers/
-│   │       ├── __init__.py
-│   │       ├── upload.py              # POST /api/upload, GET/DELETE /api/raters
-│   │       ├── calculate.py           # POST /api/calculate, /api/calculate/defaults
+│   │       ├── upload.py              # POST /api/upload (+ duplicate detection)
+│   │       ├── calculate.py           # POST /api/calculate, /defaults
 │   │       └── schema.py              # GET /api/schema/{rater_id}
-│   ├── tests/
-│   └── data/
-│       └── raters/                    # Uploaded rater storage (created at runtime)
-│           └── <rater_id>/
-│               ├── <original>.xlsx            # Uploaded workbook
-│               ├── schema.json                # Parsed RaterSchema
-│               ├── metadata.json              # Name, upload timestamp
-│               └── calculation_metadata.json  # LLM chain output (optional)
+│   └── data/raters/                   # Persistent per-rater storage (UUID directories)
+│       └── <rater_id>/
+│           ├── <original>.xlsx
+│           ├── schema.json
+│           ├── metadata.json
+│           └── calculation_metadata.json  # (optional, from LLM chain)
 │
 ├── frontend/
-│   ├── package.json
-│   ├── tsconfig.json
-│   ├── vite.config.ts                 # Vite build config (with API proxy)
-│   ├── index.html
-│   ├── public/
+│   ├── vite.config.ts                 # Vite config with /api proxy
 │   └── src/
 │       ├── main.tsx                   # React entry point
-│       ├── App.tsx                    # Main app layout
-│       ├── types.ts                   # TypeScript interfaces matching backend schemas
-│       ├── api.ts                     # Native fetch wrapper with retry logic
+│       ├── App.tsx                    # React Router — 5 routes
+│       ├── types.ts                   # TypeScript interfaces
+│       ├── api.ts                     # fetch wrapper with retry logic
 │       └── components/
-│           ├── FileUpload.tsx         # Drag-and-drop Excel upload
-│           ├── DynamicForm.tsx        # Renders form fields from schema JSON
-│           ├── FormField.tsx          # Individual field renderer (text/number/select/date/boolean)
-│           ├── PremiumResults.tsx     # Displays calculated premiums
-│           └── RaterSelector.tsx      # Select from previously uploaded raters
+│           ├── SplashScreen.tsx       # Animated welcome + Admin/Client buttons
+│           ├── Layout.tsx             # Shared header/footer (orange=admin, blue=client)
+│           ├── AdminDashboard.tsx     # Upload + persistent rater list + delete
+│           ├── AdminRaterWorkspace.tsx# Field selection + form (admin view)
+│           ├── ClientDashboard.tsx    # Auto-refreshing rater list (read-only)
+│           ├── ClientRaterWorkspace.tsx # Form + ⚙ field customization toggle
+│           ├── RaterWorkspace.tsx     # Shared 2-phase workflow (selecting → form)
+│           ├── DynamicForm.tsx        # Schema-driven form with live calculation
+│           ├── InputFieldSelector.tsx # Checkbox field picker (admin inline / client toggle)
+│           ├── FormField.tsx          # Field renderer (text/number/select/date/boolean)
+│           ├── PremiumResults.tsx     # Grouped premium output display
+│           └── FileUpload.tsx         # Drag-and-drop Excel upload
 │
 └── .gitignore
 ```
 
 ---
 
-## 4. Data Flow
+## 4. User Pathways & Routing
 
-### 4.1 Upload Flow
+### Splash Screen Flow
 ```
-User uploads Excel → POST /api/upload (multipart/form-data)
-  → Validate extension + size
-  → Save file to data/raters/<uuid>/<original_filename>.xlsx
-  → ExcelRaterParser.inspect() — survey sheets, named ranges
-  → ExcelRaterParser.extract() — pull fields, tables, formulas (fast, heuristic-only)
-  → SchemaGenerator.generate(use_llm=False) — produce RaterSchema JSON
-  → Save schema to data/raters/<uuid>/schema.json
-  → Return { rater_id, rater_name, schema }  ← FAST response here
-
-  [Background thread — non-blocking]
-  → SchemaGenerator.run_llm_enrichment(schema)
-      → LLMSchemaAnalyzer.analyze()           # field classification
-      → LLMChain.run() (if CHAIN_ENABLED)     # 3-step chain
-          → Step 1: classify outputs (final/intermediate/display)
-          → Step 2: build input→output dependency graph
-          → Step 3: translate unsupported formulas to Python
-      → Save enriched schema.json + calculation_metadata.json
-  → CalculationEngine.load_model()            # precompile Excel model
+http://localhost:5173/
+  → SplashScreen animates (2.5s)
+  → "Welcome to Cogitate Rater AI" (orange+blue gradient, shimmer)
+  → Fades out → "Choose your pathway"
+  → [Admin] button  →  navigate /admin
+  → [Client] button →  navigate /client
 ```
 
-### 4.2 Form Rendering Flow
+### Admin Pathway
 ```
-Frontend receives RaterSchema JSON
-  → Groups input_fields by "group" property
-  → For each field:
-      - field_type="text" → <input type="text">
-      - field_type="number" → <input type="number" min={} max={}>
-      - field_type="select" → <select> with options from field.options[]
-      - field_type="boolean" → <input type="checkbox"> or toggle
-      - field_type="date" → <input type="date">
-  → Pre-fills with default_value from schema
-  → Shows output_fields in a read-only premium results panel
-```
+/admin               → AdminDashboard
+  ├── FileUpload widget (drag-drop .xlsx)
+  │     └── POST /api/upload
+  │           ├── If duplicate filename → returns existing rater_id (duplicate: true)
+  │           │    → navigate /admin/rater/<existing_id>
+  │           └── New rater → parse + store → navigate /admin/rater/<new_id>
+  └── Persistent rater list (GET /api/raters on mount)
+        ├── Open → navigate /admin/rater/:id
+        └── Delete → DELETE /api/raters/:id → refresh list
 
-### 4.3 Calculation Flow
-```
-User changes any input → collect all input values into dict
-  → POST /api/calculate { rater_id, inputs: { field_name: value, ... } }
-  → Backend loads original.xlsx (cached in memory)
-  → CalculationEngine:
-      1. Clone the workbook (don't modify original)
-      2. For each input field in schema: write value to cell_ref
-      3. Trigger recalculation (using formulas library or openpyxl)
-      4. Read output cells → collect premium values
-      5. Check referral flags
-  → Return { outputs: { Premium_Total: 12345, ... }, warnings, refer }
-  → Frontend updates PremiumResults panel
+/admin/rater/:id     → AdminRaterWorkspace
+  ├── GET /api/schema/:id on mount
+  ├── Phase 1 (selecting): InputFieldSelector + Initial Premium (defaults)
+  ├── Phase 2 (form): DynamicForm + PremiumResults (live calc)
+  └── Delete Rater button
 ```
 
-### 4.4 Calculation Engine — Detailed Strategy
+### Client Pathway
+```
+/client              → ClientDashboard
+  ├── GET /api/raters on mount
+  ├── Auto-refresh every 15s + on window focus
+  └── Click rater card → navigate /client/rater/:id
 
-The Excel raters use complex formula chains (VLOOKUP, OFFSET, MATCH, IF/nested IF, etc.).
-The engine uses a **5-stage pipeline** — each stage is a fallback for the one before it.
-
-#### Stage 1 — Workbook Sanitisation (pre-load, one-time per rater)
-Before the `formulas` library touches the workbook, `_sanitize_workbook()` runs three passes:
-
-- **Pass 0 — Heavy sheet freezing**: Sheets with more formula cells than `HEAVY_SHEET_FORMULA_THRESHOLD` (default 500) have every formula replaced with its last-saved scalar value. Prevents unbounded dependency-graph expansion on actuarial cashflow sheets.
-- **Pass 0.5 — OFFSET → INDEX rewrite**: `OFFSET(ref, rows, cols)` is rewritten to an equivalent `INDEX()` expression in-memory, because the `formulas` library does not implement `OFFSET`.
-- **Pass 1+2 — Unicode sanitation & formula validation**: Unicode operators (`×` → `*`, `÷` → `/`, curly quotes, etc.) are normalised. Formulas the `formulas` parser cannot handle have their `=` stripped so they become plain text instead of crashing.
-
-#### Stage 2 — Primary: `formulas` library
-The sanitised workbook is compiled to an `ExcelModel` (cached in memory per rater). User inputs are mapped to cell keys (`'[filename]SHEETNAME'!CELL`) and `.calculate()` is called. The solution dict is read for all output cells.
-
-#### Stage 3 — Python VLOOKUP Fallback (`_resolve_vlookups_python()`)
-When the `formulas` library returns `#N/A` or `0` for a cell whose formula contains a VLOOKUP/HLOOKUP, the engine reads the lookup range directly via `openpyxl`, resolves same-sheet cell references, parses any wrapping `IF()` to select the correct branch, and performs the match in pure Python.
-
-#### Stage 4 — LLM-Translated Formula Fallback (`formula_runtime.py`)
-If `calculation_metadata.json` exists and contains a validated Python translation for the failing cell (produced by the 3-step LLM chain at upload time), `FormulaRuntime` executes it via an AST-based evaluator — no `eval()` or `exec()`. Only translations that reproduced the workbook's default output within `VALIDATION_TOLERANCE` (1%) are used.
-
-#### Stage 5 — Cached Value Fallback
-Last resort: the engine uses the last-computed Excel values loaded from `data_only=True` at model-preload time. These are exact for default inputs; stale for changed inputs (a warning is returned to the UI).
-
-**Accuracy contract**: The engine never silently returns a wrong number. Each fallback is logged. If all stages fail, the output is `null` and a warning is included in the response.
+/client/rater/:id    → ClientRaterWorkspace
+  ├── GET /api/schema/:id on mount
+  ├── DynamicForm directly (no mandatory field selection step)
+  ├── ⚙ "Customize Fields" toggle → shows InputFieldSelector overlay
+  └── Full live calculation (POST /api/calculate)
+```
 
 ---
 
-## 5. API Endpoints
+## 5. Data Flow
+
+### 5.1 Upload Flow
+```
+User drops .xlsx → POST /api/upload
+  → Check extension + size
+  → find_by_filename() — if same filename exists, return existing (duplicate: true)
+  → Save file to data/raters/<uuid>/<filename>.xlsx
+  → ExcelRaterParser: inspect() → extract() (fast, heuristic-only)
+  → SchemaGenerator.generate(use_llm=False) → RaterSchema JSON
+  → Save schema.json + metadata.json
+  → Return { rater_id, rater_name, schema, duplicate: false }  ← immediate response
+
+  [Background thread]
+  → CalculationEngine.load_model()     ← pre-compile Excel model
+  → LLMSchemaAnalyzer.analyze()        ← field classification (if LLM_ENABLED)
+  → LLMChain.run()                     ← 3-step chain (if CHAIN_ENABLED)
+  → Re-save enriched schema.json + calculation_metadata.json
+```
+
+### 5.2 Startup Pre-loading
+```
+FastAPI startup event (@app.on_event("startup"))
+  → RaterStore.list_raters()
+  → For each persisted rater:
+      CalculationEngine.load_model(rater_id, wb_path)
+  → Background thread (non-blocking)
+  → First calculation after restart is fast (no cold-load delay)
+```
+
+### 5.3 Calculation Flow
+```
+User changes input → 600ms debounce → POST /api/calculate
+  → Load schema from disk
+  → Load (or cache-hit) Excel model
+  → CalculationEngine 5-stage pipeline:
+      Stage 1: Workbook sanitization (heavy-sheet freeze, OFFSET→INDEX rewrite)
+      Stage 2: formulas library primary calculation
+      Stage 3: Python VLOOKUP fallback (for #N/A results)
+      Stage 4: LLM-translated formula fallback (formula_runtime.py, AST-safe)
+      Stage 5: Cached workbook values fallback (with warning)
+  → Return { outputs, output_fields_meta, warnings, refer }
+  → Frontend updates PremiumResults
+```
+
+---
+
+## 6. API Endpoints
 
 ### `POST /api/upload`
-Upload an Excel rater file and parse it.
-
-**Request**: `multipart/form-data` with file field  
-**Response** (returned immediately after fast heuristic parsing — LLM enrichment and model preload run in a background thread):
+**Request**: `multipart/form-data` (file)  
+**Response**:
 ```json
 {
   "rater_id": "uuid-string",
   "rater_name": "Homeowners Rater",
-  "schema": { ... RaterSchema object ... }
+  "schema": { ... RaterSchema ... },
+  "duplicate": false
 }
 ```
+`duplicate: true` when the same filename was already uploaded — `rater_id` points to the existing rater.
 
 ### `GET /api/raters`
-List all uploaded raters.
-
-**Response**:
 ```json
 [
-  { "rater_id": "uuid1", "rater_name": "Homeowners Rater", "uploaded_at": "..." },
-  { "rater_id": "uuid2", "rater_name": "MPL Rater", "uploaded_at": "..." }
+  { "rater_id": "uuid1", "rater_name": "Homeowners Rater", "original_filename": "...", "uploaded_at": "..." }
 ]
 ```
 
 ### `DELETE /api/raters/{rater_id}`
-Delete a rater and all its stored data.
-
-**Response**: `{ "deleted": true }`
+`{ "deleted": true }`
 
 ### `GET /api/schema/{rater_id}`
-Get the parsed schema for a rater.
-
-**Response**: Full `RaterSchema` JSON object.
+Returns full `RaterSchema` JSON.
 
 ### `POST /api/calculate`
-Calculate premiums for given inputs.
-
-**Request**:
-```json
-{
-  "rater_id": "uuid-string",
-  "inputs": {
-    "Year_Built": 2005,
-    "Building_limit": 750000,
-    "Coverage_type": "Basic house/basic contents",
-    "Territory": 5
-  }
-}
-```
-
-**Response**:
-```json
-{
-  "rater_id": "uuid-string",
-  "outputs": {
-    "Premium_WindHail": 1234.56,
-    "Premium_Wildfire": 789.01,
-    "Premium_AllOther": 2345.67,
-    "Premium_Total": 5678.90
-  },
-  "output_fields_meta": [
-    { "name": "Premium_Total", "label": "Total Premium", "group": "Premiums", "order": 0, "field_type": "number" }
-  ],
-  "warnings": [],
-  "refer": false
-}
-```
-`output_fields_meta` carries display metadata (label, group, order) for each output field, used by `PremiumResults.tsx` to render sorted, grouped premium rows without re-fetching the schema.
+**Request**: `{ "rater_id": "...", "inputs": [{ "field_name": value }] }`  
+**Response**: `{ "rater_id", "outputs", "output_fields_meta", "warnings", "refer" }`
 
 ### `POST /api/calculate/defaults`
-Return the default calculation outputs (using workbook defaults, no user overrides).
-Same response format as `/api/calculate`.
+Same as `/api/calculate` with empty inputs. Used to populate initial premium on load.
 
 ### `GET /health`
-Health check. Returns `{ "status": "ok" }`.
+`{ "status": "ok" }`
 
 ---
 
-## 6. Component Architecture (Frontend)
+## 7. Component Architecture (Frontend V3)
 
-### 6.1 Layout Overview
-
+### 7.1 Route Layout
 ```
-┌──────────────────────────────────────────────────────────────────┐
-│  Header: "Cogitate Rater Engine"  [CR logo]                      │
-│  Tab strip: │ Dashboard │ PAR × │ MPL × │ Homeowners × │ ...     │
-├──────────────────────────────────────────────────────────────────┤
-│  (Dashboard tab active):                                         │
-│    FileUpload zone                                               │
-│    Open Raters quick-links (if any tabs are open)                │
-│                                                                  │
-│  (Rater tab active):                                             │
-│    DynamicForm + PremiumResults for that rater                   │
-├──────────────────────────────────────────────────────────────────┤
-│  Footer: version info                                            │
-└──────────────────────────────────────────────────────────────────┘
+/                    SplashScreen (full-screen, no layout wrapper)
+/admin               Layout (orange header) > AdminDashboard
+/admin/rater/:id     Layout (orange header) > AdminRaterWorkspace
+/client              Layout (blue header)   > ClientDashboard
+/client/rater/:id    Layout (blue header)   > ClientRaterWorkspace
 ```
 
-### 6.2 Component Tree
-
+### 7.2 Component Tree
 ```
-App.tsx                             // Manages LoadedRater[] + activeTab state
-├── Header (tab strip)              // Dashboard tab + one tab per loaded rater
-├── [Dashboard tab]                 // Always mounted, shown when activeTab === 'home'
-│   ├── FileUpload                  // Drag-drop zone for new Excel upload
-│   └── Open Raters quick-links    // Cards linking to each open rater tab
-├── [Rater tab: PAR]                // display:block when activeTab === PAR rater_id
-│   └── DynamicForm (PAR)
-│       ├── FormField (field 1)
-│       ├── FormField (field 2 - select)
-│       └── PremiumResults          // Read-only output panel
-│           ├── OutputField (Premium: $X)
-│           └── ReferralBadge       // shown if refer=true
-├── [Rater tab: MPL]                // display:none (hidden, state preserved)
-│   └── DynamicForm (MPL)          // Mounted but invisible — keeps full state
-└── [Rater tab: Homeowners]         // display:none (hidden, state preserved)
-    └── DynamicForm (Homeowners)
-```
-
-**Key**: All `DynamicForm` instances are mounted simultaneously. Inactive tabs are
-hidden with `display: none` (not unmounted), so each rater's input values, last
-calculation result, and drag-drop field layout are preserved across tab switches.
-
-### 6.3 App.tsx State Model
-
-```typescript
-interface LoadedRater {            // One entry per open rater tab
-  raterId: string;
-  raterName: string;              // Used as the tab label
-  schema: RaterSchema;
-}
-
-// Array preserves upload order (= tab order)
-const [loadedRaters, setLoadedRaters] = useState<LoadedRater[]>([]);
-// 'home' = Dashboard; any other string = open rater's raterId
-const [activeTab, setActiveTab] = useState<'home' | string>('home');
+App.tsx  (BrowserRouter)
+├── SplashScreen                     / route
+├── Layout [mode=admin]
+│   ├── AdminDashboard               /admin
+│   │   ├── FileUpload
+│   │   └── RaterCard × N (from GET /api/raters)
+│   └── AdminRaterWorkspace          /admin/rater/:id
+│       └── RaterWorkspace (shared)
+│           ├── Phase 1: InputFieldSelector + PremiumResults (defaults)
+│           └── Phase 2: DynamicForm
+│               ├── FormField × N    (draggable, grouped)
+│               └── PremiumResults   (live-updating)
+└── Layout [mode=client]
+    ├── ClientDashboard              /client
+    │   └── RaterCard × N (from GET /api/raters, auto-refresh 15s)
+    └── ClientRaterWorkspace         /client/rater/:id
+        ├── ⚙ Toggle → InputFieldSelector (overlay panel)
+        └── DynamicForm
+            ├── FormField × N
+            └── PremiumResults
 ```
 
-### 6.4 Dynamic Form Generation Algorithm
-```typescript
-// In DynamicForm.tsx — unchanged; renders all input fields from schema
-function DynamicForm({ raterId, schema }) {
-  // 1. Filter to impacting input fields
-  const fields = schema.input_fields.filter(f => f.impacts_output);
-  
-  // 2. Group fields by their "group" property
-  const groups = groupBy(fields, f => f.group);
-  
-  // 3. For each group, render draggable FormField components
-  return groups.map(([groupName, fields]) => (
-    <section>
-      <h3>{groupName}</h3>
-      {fields.sort(byOrder).map(field => (
-        <FormField 
-          key={field.name}
-          field={field}
-          value={values[field.name]}
-          onChange={handleChange}
-        />
-      ))}
-    </section>
-  ));
+### 7.3 Key Behavioural Differences: Admin vs Client
 
-  // PremiumResults panel shown alongside the form inputs
-}
-```
+| Feature | Admin | Client |
+|---------|-------|--------|
+| Upload raters | ✅ FileUpload widget | ❌ No upload |
+| Delete raters | ✅ Delete button on each card | ❌ No delete |
+| Field selection | ✅ Always visible (Phase 1) | ✅ Behind ⚙ toggle |
+| Header color | 🟠 Orange | 🔵 Blue |
+| Rater list refresh | On mount + manual ↻ | Every 15s + on focus |
 
 ---
 
-## 7. Guardrails & Constraints
+## 8. Persistence Model
 
-### Strict Retrieval-Only Policy
-- The system uses **ONLY** data from the uploaded Excel file
-- No external rate databases, no internet lookups, no hardcoded rates
-- If an Excel file is missing expected data: return `"Insufficient data"` warning
-- All lookup tables, rates, and factors come from the Excel itself
+```
+backend/data/raters/
+└── <rater_uuid>/
+    ├── <original_filename>.xlsx      # Uploaded workbook (used for calculation)
+    ├── schema.json                   # Parsed RaterSchema (re-saved after LLM enrichment)
+    ├── metadata.json                 # { rater_id, rater_name, original_filename, uploaded_at }
+    └── calculation_metadata.json     # LLM chain results (optional)
+```
 
-### Validation Rules
-- Input validation enforced from Excel data validations + schema constraints
-- `min_value`/`max_value` from boundary condition cells (when present)
-- `required` flag for all named-range inputs (default: true)
-- `options` list enforced for SELECT fields (populated from data validations or pick lists)
-
-### Calculation Accuracy
-- Premium calculations must match Excel to within ±$0.01 (rounding tolerance)
-- Test suite compares Python-calculated outputs against Excel's `data_only=True` values
-- If a formula can't be evaluated, return a warning rather than a wrong number
+- Raters are permanent until explicitly deleted via `DELETE /api/raters/{id}`
+- Server startup pre-loads all persisted models in a background thread
+- `find_by_filename()` enables duplicate detection without scanning full schemas
+- No database required — pure file system
 
 ---
 
-## 8. LLM Integration (Upload-Time Only)
+## 9. LLM Integration (Upload-Time Only)
 
-Two complementary LLM layers run **once at upload time** in a background thread.
-No LLM calls happen at runtime — premium calculation is fully deterministic.
+No LLM calls at runtime. Both layers run once per rater in a background thread after upload.
 
-### 8.1 Layer 1 — LLM Schema Analyzer (`llm_analyzer.py`)
+### Layer 1 — `llm_analyzer.py`
+- Classifies inputs: rating-relevant vs informational
+- Suggests semantic field groupings
+- Traces formula dependency chains
 
-Improves the heuristic extraction with semantic understanding:
+### Layer 2 — `llm_chain.py` (3-step chain, if `CHAIN_ENABLED=true`)
+- **Step 1**: Classify outputs as final / intermediate / display
+- **Step 2**: Build input→output dependency graph
+- **Step 3**: Translate unsupported formulas (OFFSET+MATCH) to validated Python expressions
 
-```
-ExcelRaterParser.extract()            → raw RaterSchema
-LLMSchemaAnalyzer.analyze(schema)     → field classifications + dependency graph
-SchemaGenerator._merge_llm_results()  → overlay LLM data where confidence ≥ 0.8
-RaterStore.save_schema()              → persist enriched schema
-```
+Results saved to `calculation_metadata.json`. Used at runtime only by `formula_runtime.py` as a Stage 4 fallback.
 
-**What it does:**
-1. Classifies input fields as rating-inputs vs informational (e.g. address, agent name)
-2. Traces formula dependency chains for premium calculation
-3. Suggests boundary conditions from lookup table data
-4. Assigns semantic field groupings
-
-### 8.2 Layer 2 — 3-Step LLM Chain (`llm_chain.py`)
-
-Optional chain (controlled by `CHAIN_ENABLED`) that runs after Layer 1:
-
-```
-Step 1 — Output Identifier
-  → Classify all detected outputs as: final | intermediate | display
-  → Terminal nodes in the formula DAG (not referenced by other outputs) = final
-  → Results saved to CalculationMetadata.final_output_names etc.
-
-Step 2 — Dependency Graph Builder
-  → Maps each input field to the output fields it drives
-  → Stored in CalculationMetadata.dependency_graph
-
-Step 3 — Formula Translator
-  → Converts unsupported Excel formulas (OFFSET+MATCH, deep VLOOKUPs)
-    into equivalent Python expressions
-  → Validated against known workbook defaults (must match within VALIDATION_TOLERANCE)
-  → Stored in CalculationMetadata.formula_translations
-
-All results → saved to data/raters/<uuid>/calculation_metadata.json
-```
-
-**Runtime use of chain results (`formula_runtime.py`):**
-When the `formulas` library fails to evaluate a cell, `CalculationEngine` falls back to
-the LLM-translated Python expression. Execution uses `formula_runtime.py` — an AST-based
-safe evaluator (no `eval()` / `exec()`) with a whitelisted set of math operations.
-
-### 8.3 Common Guardrails (both layers)
-- Input: Only the parsed schema JSON is sent to the LLM (never raw Excel or file paths)
-- Output: LLM results are validated against actual field names and formula references
-- Confidence threshold: Layer 1 only overrides heuristics when confidence ≥ 0.8; Layer 2 formula translations discarded below `FORMULA_TRANSLATION_MIN_CONFIDENCE`
-- Graceful fallback: If LLM is unavailable or the chain fails, system uses heuristics only
-
-See `docs/LANGCHAIN_INTEGRATION.md` for the full design document.
+See `docs/LANGCHAIN_INTEGRATION.md` for the full design.
 
 ---
 
-## 9. Implementation Status
+## 10. Guardrails & Constraints
 
-All components are **fully implemented and functional**:
-
-| File | Status | Description |
-|------|--------|-------------|
-| `backend/app/models/schemas.py` | ✅ Complete | All Pydantic models incl. LLMAnalysisResult |
-| `backend/app/services/excel_parser.py` | ✅ Complete | ExcelRaterParser with 2-phase inspect/extract |
-| `backend/app/services/calculation_engine.py` | ✅ Complete | formulas-based calculation with model caching |
-| `backend/app/services/schema_generator.py` | ✅ Complete | Heuristic + LLM enrichment pipeline |
-| `backend/app/services/rater_store.py` | ✅ Complete | File-based storage (save/load/list/delete) |
-| `backend/app/services/llm_analyzer.py` | ✅ Complete | One-time LLM schema analysis (Gemini/OpenAI) |
-| `backend/app/services/llm_chain.py` | ✅ Complete | 3-step upload-time chain: output classification, dependency graph, formula translation |
-| `backend/app/services/formula_runtime.py` | ✅ Complete | AST-safe Python executor for LLM-translated formulas |
-| `backend/app/services/guardrails.py` | ✅ Complete | Input/output validation for LLM calls |
-| `backend/app/config.py` | ✅ Complete | All config incl. LLM settings, .env loading |
-| `backend/app/main.py` | ✅ Complete | FastAPI app with CORS + 3 routers |
-| `backend/app/routers/upload.py` | ✅ Complete | Upload, list, delete raters |
-| `backend/app/routers/calculate.py` | ✅ Complete | Calculate + calculate defaults |
-| `backend/app/routers/schema.py` | ✅ Complete | Get schema by rater_id |
-| `frontend/src/types.ts` | ✅ Complete | TypeScript interfaces matching backend |
-| `frontend/src/api.ts` | ✅ Complete | Native fetch with retry + error handling |
-| `frontend/src/App.tsx` | ✅ Complete | **Multi-rater tabbed dashboard** — `LoadedRater[]` + tab strip + mount-and-hide `DynamicForm` instances |
-| `frontend/src/components/FileUpload.tsx` | ✅ Complete | Drag-and-drop Excel upload |
-| `frontend/src/components/DynamicForm.tsx` | ✅ Complete | Schema-driven form + calculation |
-| `frontend/src/components/FormField.tsx` | ✅ Complete | Field renderer (all types) |
-| `frontend/src/components/PremiumResults.tsx` | ✅ Complete | Premium output display |
-| `frontend/src/components/RaterSelector.tsx` | ✅ Complete | Rater picker dropdown (retained; superseded by tab navigation) |
-
-**Key Pydantic models added since initial implementation:**
-
-| Model | Description |
-|-------|-------------|
-| `OutputClassification` | LLM chain Step 1: final/intermediate/display tag for each output |
-| `FormulaTranslation` | LLM chain Step 3: Python expression + validation status for one formula |
-| `DependencyInfo` | LLM chain Step 2: direct + transitive input dependencies for one output |
-| `ChainResult` | Bundled output of all 3 chain steps |
-| `CalculationMetadata` | Persisted chain results (saved as `calculation_metadata.json`) |
-| `OutputFieldMeta` | Display metadata (label, group, order) returned with every `CalculationResult` |
+- **Strict retrieval-only**: All rates/factors come from the uploaded Excel — no hardcoded data
+- **LLM is optional**: `LLM_ENABLED=false` → pure heuristic extraction, full functionality
+- **Calculation accuracy**: 5-stage pipeline with explicit fallback logging; never silently wrong
+- **Duplicate detection**: Re-uploading same filename → redirect to existing rater (no duplicate storage)
+- **No auth boundary**: Admin/Client is a UI pathway choice, not a security control
 
 ---
 
-## 10. Key Design Decisions
+## 11. Implementation Status (V3)
 
-1. **UUID-based rater storage**: Each uploaded rater gets a UUID. The original Excel + parsed schema are stored together under `backend/data/raters/<uuid>/`.
+| File | Status | V3 Change |
+|------|--------|-----------|
+| `backend/app/main.py` | ✅ | Added startup model pre-loading |
+| `backend/app/models/schemas.py` | ✅ | Added `duplicate: bool` to `UploadResponse` |
+| `backend/app/services/rater_store.py` | ✅ | Added `find_by_filename()` |
+| `backend/app/routers/upload.py` | ✅ | Added duplicate detection check |
+| `frontend/src/App.tsx` | ✅ | Replaced tab system with React Router (5 routes) |
+| `frontend/src/index.css` | ✅ | Splash animations (fadeInUp, shimmer gradient) |
+| `frontend/src/types.ts` | ✅ | Added `duplicate?` to `UploadResponse` |
+| `frontend/src/components/SplashScreen.tsx` | ✅ | New — animated welcome + pathway selection |
+| `frontend/src/components/Layout.tsx` | ✅ | New — shared header/footer (admin/client modes) |
+| `frontend/src/components/AdminDashboard.tsx` | ✅ | New — upload + persistent rater list + delete |
+| `frontend/src/components/AdminRaterWorkspace.tsx` | ✅ | New — admin rater view |
+| `frontend/src/components/ClientDashboard.tsx` | ✅ | New — auto-refresh rater list |
+| `frontend/src/components/ClientRaterWorkspace.tsx` | ✅ | New — form + ⚙ field toggle |
+| All other files | ✅ | Unchanged from V2 |
 
-2. **Schema-driven UI**: The frontend never hardcodes any fields. Everything comes from the JSON schema. This makes the UI truly dynamic — any rater file automatically gets a form.
 
-3. **formulas library for calculation**: Rather than translating Excel formulas to Python (error-prone), the engine compiles the entire workbook into a model and evaluates formulas deterministically. This preserves 100% accuracy.
+- Raters are permanent until explicitly deleted via `DELETE /api/raters/{id}`
+- Server startup pre-loads all persisted models in a background thread
+- `find_by_filename()` enables duplicate detection without scanning full schemas
+- No database required — pure file system
 
-4. **Field grouping**: The parser assigns fields to logical groups using label heuristics + optional LLM analysis. The frontend renders sections per group.
+---
 
-5. **Debounced calculation**: The frontend debounces input changes before sending calculation requests. This prevents overwhelming the backend while still feeling "live".
+## 9. LLM Integration (Upload-Time Only)
 
-6. **No database needed**: Rater data is stored as files on disk (JSON schema + xlsx workbook). A database can be added later for multi-user scenarios.
+No LLM calls at runtime. Both layers run once per rater in a background thread after upload.
 
-7. **LLM is optional**: The LLM analysis at upload time is entirely optional. If `LLM_ENABLED=false` or no API key is set, the system falls back to pure heuristic extraction with zero degradation in functionality.
+### Layer 1 — `llm_analyzer.py`
+- Classifies inputs: rating-relevant vs informational
+- Suggests semantic field groupings
+- Traces formula dependency chains
+
+### Layer 2 — `llm_chain.py` (3-step chain, if `CHAIN_ENABLED=true`)
+- **Step 1**: Classify outputs as final / intermediate / display
+- **Step 2**: Build input→output dependency graph
+- **Step 3**: Translate unsupported formulas (OFFSET+MATCH) to validated Python expressions
+
+Results saved to `calculation_metadata.json`. Used at runtime only by `formula_runtime.py` as a Stage 4 fallback.
+
+See `docs/LANGCHAIN_INTEGRATION.md` for the full design.
+
+---
+
+## 10. Guardrails & Constraints
+
+- **Strict retrieval-only**: All rates/factors come from the uploaded Excel — no hardcoded data
+- **LLM is optional**: `LLM_ENABLED=false` → pure heuristic extraction, full functionality
+- **Calculation accuracy**: 5-stage pipeline with explicit fallback logging; never silently wrong
+- **Duplicate detection**: Re-uploading same filename → redirect to existing rater (no duplicate storage)
+- **No auth boundary**: Admin/Client is a UI pathway choice, not a security control
+
+---
+
+## 11. Implementation Status (V3)
+
+| File | Status | V3 Change |
+|------|--------|-----------|
+| `backend/app/main.py` | ✅ | Added startup model pre-loading |
+| `backend/app/models/schemas.py` | ✅ | Added `duplicate: bool` to `UploadResponse` |
+| `backend/app/services/rater_store.py` | ✅ | Added `find_by_filename()` |
+| `backend/app/routers/upload.py` | ✅ | Added duplicate detection check |
+| `frontend/src/App.tsx` | ✅ | Replaced tab system with React Router (5 routes) |
+| `frontend/src/index.css` | ✅ | Splash animations (fadeInUp, shimmer gradient) |
+| `frontend/src/types.ts` | ✅ | Added `duplicate?` to `UploadResponse` |
+| `frontend/src/components/SplashScreen.tsx` | ✅ | New — animated welcome + pathway selection |
+| `frontend/src/components/Layout.tsx` | ✅ | New — shared header/footer (admin/client modes) |
+| `frontend/src/components/AdminDashboard.tsx` | ✅ | New — upload + persistent rater list + delete |
+| `frontend/src/components/AdminRaterWorkspace.tsx` | ✅ | New — admin rater view |
+| `frontend/src/components/ClientDashboard.tsx` | ✅ | New — auto-refresh rater list |
+| `frontend/src/components/ClientRaterWorkspace.tsx` | ✅ | New — form + ⚙ field toggle |
+| All other files | ✅ | Unchanged from V2 |

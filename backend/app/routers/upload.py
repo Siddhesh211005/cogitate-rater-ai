@@ -42,6 +42,18 @@ async def upload_rater(file: UploadFile = File(...)):
     if suffix not in ALLOWED_EXTENSIONS:
         raise HTTPException(400, f"Unsupported file type '{suffix}'. Allowed: {ALLOWED_EXTENSIONS}")
 
+    # ── Check for duplicate rater (same filename already uploaded) ──
+    existing = store.find_by_filename(file.filename)
+    if existing:
+        existing_id = existing["rater_id"]
+        if store.rater_exists(existing_id):
+            return UploadResponse(
+                rater_id=existing_id,
+                rater_name=existing.get("rater_name", file.filename),
+                rater_schema=store.load_schema(existing_id),
+                duplicate=True,
+            )
+
     # ── Read file bytes ───────────────────────────────────────────────
     contents = await file.read()
     if len(contents) > UPLOAD_MAX_SIZE:

@@ -212,3 +212,4 @@ class UploadResponse(BaseModel):
     rater_id: str
     rater_name: str
     rater_schema: RaterSchema = Field(alias="schema")
+    duplicate: bool = False

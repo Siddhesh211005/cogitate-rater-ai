@@ -1,4 +1,4 @@
-# Canonical JSON Schema Specification
+# Canonical JSON Schema Specification — V3
 
 > **Purpose**: Defines the exact JSON structure that bridges the Excel parser (backend)  
 > to the Dynamic Form (frontend). This is the API contract.
@@ -9,7 +9,7 @@
 
 The `RaterSchema` is the canonical JSON representation of a parsed Excel rater workbook.
 It is produced by the backend's `ExcelRaterParser` → `SchemaGenerator` pipeline and consumed
-by the frontend's `DynamicForm` component to render the UI.
+by `DynamicForm`, `AdminRaterWorkspace`, and `ClientRaterWorkspace` to render the UI.
 
 ---
 
@@ -147,25 +147,43 @@ by the frontend's `DynamicForm` component to render the UI.
 
 ---
 
+## Upload Response
+
+### `POST /api/upload` Response
+```json
+{
+  "rater_id": "a1b2c3d4-e5f6-...",
+  "rater_name": "Homeowners Rater",
+  "schema": { ... RaterSchema ... },
+  "duplicate": false
+}
+```
+`duplicate: true` when a file with the same original filename was already uploaded. `rater_id` points to the existing rater — the frontend navigates to it instead of treating it as new.
+
+---
+
 ## Calculation Request/Response
 
 ### Request: `POST /api/calculate`
 ```json
 {
   "rater_id": "a1b2c3d4-e5f6-...",
-  "inputs": {
-    "Year_Built": 2005,
-    "Building_limit": 750000,
-    "Coverage_type": "Basic house/basic contents",
-    "Territory": 5,
-    "Base_deductible_factor": 2500,
-    "Burglar_alarm": "Yes",
-    "Lien_free": "No",
-    "Security_protection": "No",
-    "Renovation_or_Construction_surcharge": "None"
-  }
+  "inputs": [
+    {
+      "Year_Built": 2005,
+      "Building_limit": 750000,
+      "Coverage_type": "Basic house/basic contents",
+      "Territory": 5,
+      "Base_deductible_factor": 2500,
+      "Burglar_alarm": "Yes",
+      "Lien_free": "No",
+      "Security_protection": "No",
+      "Renovation_or_Construction_surcharge": "None"
+    }
+  ]
 }
 ```
+`inputs` is an **array of objects** — most raters use a single object. Multiple objects are merged before calculation.
 
 ### Response
 ```json
@@ -191,7 +209,7 @@ Same as `/api/calculate` but with empty inputs — returns defaults from the wor
 ```json
 {
   "rater_id": "a1b2c3d4-e5f6-...",
-  "inputs": {}
+  "inputs": [{}]
 }
 ```
 
@@ -227,39 +245,6 @@ Same as `/api/calculate` but with empty inputs — returns defaults from the wor
   }
 }
 ```
-
----
-
-## Example Schemas by Rater File
-
-### Homeowners Rater — Expected Schema Summary
-- **input_fields**: 9 named-range inputs + ~30 label-scanned inputs = ~40 total
-- **output_fields**: 7 (WindHail, Wildfire, AllOther, Adjusted, Adjustments, Total, Refer)
-- **lookup_tables**: Embedded in same sheet (not extracted as separate tables by current parser)
-- **groups**: Property Details, Coverage, Wildfire, Deductible, Credits & Surcharges, Premium Output
-
-### MPL Rater — Expected Schema Summary
-- **input_fields**: ~15 (from label/value scan on Rater sheet)
-  - Name, Address, State, Class Description, Revenue, Longevity, Experience, Risk Management, Sub-Contracted Work, Retroactive Date, Deductible, Limit, Split Limit + 7 individual risk factors
-- **output_fields**: ~5 (Base Rate, Rating Multiple, Final Multiplier, Premium)
-- **lookup_tables**: ~10 (from Pick List and Code sheets)
-- **groups**: Insured Info, Rating Factors, Individual Risk Assessment, Premium Output
-
-### PAR Model — Expected Schema Summary
-- **input_fields**: 14 (all named ranges)
-  - Age, Sex, Prem_freq, Currency, Smoking, Prem_term, mat_age, SumAssured, DB_option, DB_xTPP, DoD_int, CalcBy, PremTarget, Rider_Purchase
-- **output_fields**: 7
-  - Premium_Rate, modal_prem, BenTerm, AnnualPrem, SA, modal_prem_w_discount, CashFlow30
-- **lookup_tables**: 5 major (Index table, Prem_Rate, GCV_fac, AD_rate, TB_rate)
-- **groups**: Policyholder Info, Premium Details, Death Benefit, Premium Output
-
-### Excess Follow Form — Expected Schema Summary
-- **input_fields**: ~20 (across 3 input sheets)
-  - State, Underlying Premium, Underlying Limit, Excess Limit, Attachment Point, Coverage, 7 risk factors, Side A factor, Run-off, ERP, Terrorism discount, Schedule rating factors
-- **output_fields**: ~10 (from XS Final Premium Calculation sheet)
-  - Rate Per Million, Avg Score, % of Underlying, Schedule Factor, Calculated Premium, Minimum Premium, Final Premium, Run-off Premium, ERP Premium, Final After Adjustments
-- **lookup_tables**: Multiple rate tables (countrywide, state exceptions, Georgia, Section G)
-- **groups**: Step A - Base Inputs, Step A - Risk Factors, Step B-F - Modifiers, Step G - Schedule Rating, Premium Output
 
 ---
 

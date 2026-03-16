@@ -35,7 +35,7 @@ logging.basicConfig(
 app = FastAPI(
     title="Cogitate Rater Engine",
     description="Dynamic insurance rater UI — upload any Excel rater, get a web form, calculate premiums.",
-    version="0.1.0",
+    version="3.0.0",
 )
 
 # ── CORS ──────────────────────────────────────────────────────────────────
@@ -58,3 +58,34 @@ app.include_router(calculate.router, prefix="/api")
 @app.get("/health")
 def health_check():
     return {"status": "ok"}
+
+
+# ── Startup: pre-load models for all persisted raters ─────────────────────
+@app.on_event("startup")
+def preload_existing_raters():
+    """Pre-load calculation models for all persisted raters so first
+    calculation is fast after a server restart."""
+    import threading
+    from app.services.rater_store import RaterStore
+    from app.services.calculation_engine import engine
+
+    store = RaterStore()
+
+    def _preload():
+        raters = store.list_raters()
+        if not raters:
+            return
+        logger = logging.getLogger(__name__)
+        logger.info("Pre-loading %d persisted rater(s)…", len(raters))
+        for meta in raters:
+            rid = meta.get("rater_id")
+            if not rid or not store.rater_exists(rid):
+                continue
+            try:
+                wb_path = store.get_workbook_path(rid)
+                engine.load_model(rid, wb_path)
+                logger.info("  ✓ Pre-loaded %s (%s)", meta.get("rater_name", rid), rid)
+            except Exception as exc:
+                logger.warning("  ✗ Failed to pre-load %s: %s", rid, exc)
+
+    threading.Thread(target=_preload, daemon=True).start()

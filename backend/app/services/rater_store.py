@@ -121,6 +121,20 @@ class RaterStore:
     def rater_exists(self, rater_id: str) -> bool:
         return (self.base_dir / rater_id / "schema.json").exists()
 
+    def find_by_filename(self, filename: str) -> dict[str, Any] | None:
+        """Find an existing rater by original filename. Returns metadata if found."""
+        if not self.base_dir.exists():
+            return None
+        for d in self.base_dir.iterdir():
+            if not d.is_dir():
+                continue
+            meta_path = d / "metadata.json"
+            if meta_path.exists():
+                meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                if meta.get("original_filename") == filename:
+                    return meta
+        return None
+
     def delete_rater(self, rater_id: str) -> bool:
         """Delete a rater directory and all its contents."""
         rater_dir = self.base_dir / rater_id
