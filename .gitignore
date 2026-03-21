@@ -3,6 +3,14 @@
 .env.*
 *.env
 !.env.example
+*.enc
+
+# ── Rater Data ───────────────────────────────────────────────────────
+backend/data/
+
+# ── Cache (IMPORTANT) ────────────────────────────────────────────────
+backend/cache/
+cache/
 
 # ── Python ────────────────────────────────────────────────────────────
 __pycache__/
@@ -69,3 +77,4 @@ backend/data/
 *.bak
 *.tmp
 *.swp
+
