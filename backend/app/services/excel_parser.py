@@ -84,6 +84,7 @@ from typing import Any
 
 import openpyxl
 from openpyxl.cell.cell import Cell
+from openpyxl.utils.cell import range_boundaries, column_index_from_string
 from openpyxl.workbook import Workbook
 from openpyxl.worksheet.worksheet import Worksheet
 
@@ -255,6 +256,9 @@ class ExcelRaterParser:
         self._input_fields: list[RaterField] = []
         self._output_fields: list[RaterField] = []
         self._lookup_tables: list[LookupTable] = []
+        self._lookup_mapping_sources: dict[str, str] = {}
+        self._sheet_dropdown_candidates: dict[str, dict[str, list[Any]]] = {}
+        self._workbook_dropdown_candidates: list[dict[str, Any]] = []
         self._formula_mappings: list[FormulaMapping] = []
         self._sheet_infos: list[SheetInfo] = []
 
@@ -381,6 +385,11 @@ class ExcelRaterParser:
         self._extract_label_value_fields()
         self._extract_empty_input_cells()  # FIX 3: Detect empty cells referenced by formulas
         self._extract_lookup_tables()
+        lookup_mappings = self.extract_lookup_mappings()
+        if lookup_mappings:
+            self._attach_lookup_mappings(lookup_mappings)
+            self._apply_lookup_mappings_to_fields(lookup_mappings)
+        self._apply_fallback_dropdowns()
         self._extract_formula_mappings()
         self._deduplicate_fields()
         self._classify_outputs_by_dag()
@@ -793,6 +802,793 @@ class ExcelRaterParser:
                 continue
 
     # ── Lookup table extraction ──────────────────────────────────────────
+
+    def extract_lookup_mappings(self) -> dict[str, list[tuple[Any, str]]]:
+        """
+        Scan all sheets (including hidden) for 2-column mappings and return
+        a dict: {"field_name": [(value, label), ...]}.
+        """
+        mappings: dict[str, list[tuple[Any, str]]] = {}
+        self._lookup_mapping_sources = {}
+
+        input_fields = list(self._input_fields)
+        if not input_fields:
+            return mappings
+
+        def _normalize_name(name: str) -> str:
+            return re.sub(r"[^a-z0-9]+", "_", name.lower()).strip("_")
+
+        def _pick_field_name(candidates: list[str]) -> str | None:
+            best_name = None
+            best_score = 0
+            for field in input_fields:
+                fname = field.name.lower()
+                for cand in candidates:
+                    cn = _normalize_name(cand)
+                    if not cn:
+                        continue
+                    if fname == cn:
+                        return field.name
+                    if fname in cn or cn in fname:
+                        score = min(len(fname), len(cn))
+                        if score > best_score:
+                            best_score = score
+                            best_name = field.name
+            if best_score >= 3:
+                return best_name
+            return None
+
+        def _is_garbage_column(values: list[Any]) -> bool:
+            if not values:
+                return True
+            nulls = sum(1 for v in values if v is None or str(v).strip() == "")
+            return (nulls / max(len(values), 1)) > 0.8
+
+        def _looks_like_mapping(codes: list[Any], labels: list[Any]) -> bool:
+            if len(codes) < 3 or len(labels) < 3:
+                return False
+            if _is_garbage_column(codes) or _is_garbage_column(labels):
+                return False
+            unique_codes = {c for c in codes if c is not None and str(c).strip() != ""}
+            if len(unique_codes) == 0 or len(unique_codes) >= 50:
+                return False
+            for lbl in labels:
+                if lbl is None or str(lbl).strip() == "":
+                    continue
+                if not isinstance(lbl, str):
+                    return False
+            return True
+
+        def _add_mapping(field_name: str, pairs: list[tuple[Any, str]], sheet_name: str) -> None:
+            if not pairs:
+                return
+            existing = mappings.get(field_name, [])
+            seen = {v for v, _ in existing}
+            for val, lbl in pairs:
+                if val in seen:
+                    continue
+                existing.append((val, lbl))
+                seen.add(val)
+            mappings[field_name] = existing
+            if field_name not in self._lookup_mapping_sources:
+                self._lookup_mapping_sources[field_name] = sheet_name
+
+        # 1) Named range extraction
+        try:
+            for name, defn in self.wb.defined_names.items():
+                for title, coord in defn.destinations:
+                    if not coord or ":" not in coord:
+                        continue
+                    try:
+                        min_col, min_row, max_col, max_row = range_boundaries(coord)
+                    except Exception:
+                        continue
+                    if (max_col - min_col) != 1:
+                        continue
+                    ws = self.wb_data[title]
+                    rows = list(ws[coord])
+                    if not rows:
+                        continue
+
+                    header_row = rows[0]
+                    header_a = header_row[0].value
+                    header_b = header_row[1].value
+                    has_headers = isinstance(header_a, str) and isinstance(header_b, str)
+                    data_rows = rows[1:] if has_headers else rows
+
+                    codes = []
+                    labels = []
+                    for r in data_rows:
+                        if len(r) < 2:
+                            continue
+                        codes.append(r[0].value)
+                        labels.append(r[1].value)
+
+                    if not _looks_like_mapping(codes, labels):
+                        continue
+
+                    candidate_names = [name, str(header_a or ""), str(header_b or ""), title]
+                    field_name = _pick_field_name(candidate_names)
+                    if not field_name:
+                        continue
+
+                    pairs = []
+                    for val, lbl in zip(codes, labels):
+                        if val is None or str(val).strip() == "":
+                            continue
+                        if lbl is None or str(lbl).strip() == "":
+                            continue
+                        pairs.append((val, str(lbl)))
+
+                    _add_mapping(field_name, pairs, title)
+        except Exception:
+            pass
+
+        # 2) Sheet scanning for 2-column mappings
+        for sheet_name in self.wb_data.sheetnames:
+            ws = self.wb_data[sheet_name]
+            max_row = min(ws.max_row or 0, 500)
+            max_col = min(ws.max_column or 0, 40)
+            if max_row < 3 or max_col < 2:
+                continue
+
+            # Preload row values for light-weight scanning
+            rows = list(ws.iter_rows(min_row=1, max_row=max_row,
+                                     min_col=1, max_col=max_col,
+                                     values_only=True))
+            if not rows:
+                continue
+
+            for col_idx in range(0, max_col - 1):
+                col_a = [r[col_idx] if col_idx < len(r) else None for r in rows]
+                col_b = [r[col_idx + 1] if (col_idx + 1) < len(r) else None for r in rows]
+
+                if _is_garbage_column(col_a) or _is_garbage_column(col_b):
+                    continue
+
+                header_a = col_a[0]
+                header_b = col_b[0]
+                has_headers = isinstance(header_a, str) and isinstance(header_b, str)
+
+                data_a = col_a[1:] if has_headers else col_a
+                data_b = col_b[1:] if has_headers else col_b
+
+                if not _looks_like_mapping(data_a, data_b):
+                    continue
+
+                candidate_names = [str(header_a or ""), str(header_b or ""), sheet_name]
+                field_name = _pick_field_name(candidate_names)
+                if not field_name:
+                    continue
+
+                pairs = []
+                for val, lbl in zip(data_a, data_b):
+                    if val is None or str(val).strip() == "":
+                        continue
+                    if lbl is None or str(lbl).strip() == "":
+                        continue
+                    pairs.append((val, str(lbl)))
+
+                _add_mapping(field_name, pairs, sheet_name)
+
+        return mappings
+
+    def _attach_lookup_mappings(self, mappings: dict[str, list[tuple[Any, str]]]) -> None:
+        """Attach lookup mappings as lookup tables without removing existing ones."""
+        for field_name, pairs in mappings.items():
+            if not pairs:
+                continue
+            sheet_name = self._lookup_mapping_sources.get(field_name, "")
+            rows = [{"value": val, "label": lbl} for val, lbl in pairs]
+            self._lookup_tables.append(LookupTable(
+                name=f"mapping_{field_name}",
+                sheet=sheet_name,
+                columns=["value", "label"],
+                rows=rows,
+                cell_range="",
+            ))
+
+    def _apply_lookup_mappings_to_fields(self, mappings: dict[str, list[tuple[Any, str]]]) -> None:
+        """Populate missing dropdowns using value/label mappings."""
+        for field in self._input_fields:
+            if field.options:
+                continue
+            pairs = mappings.get(field.name)
+            if not pairs:
+                continue
+            seen = set()
+            for val, lbl in pairs:
+                if val in seen:
+                    continue
+                field.options.append(FieldOption(label=str(lbl), value=val))
+                seen.add(val)
+            if field.options:
+                field.field_type = FieldType.SELECT
+
+    def _apply_fallback_dropdowns(self) -> None:
+        """Fallback dropdown extraction without data validation."""
+        for field in self._input_fields:
+            if field.options:
+                continue
+            if not field.sheet or not field.cell_ref:
+                continue
+            if not self._should_apply_fallback(field):
+                continue
+
+            options = self._extract_workbook_fallback_options(field)
+            if not options:
+                options = self._extract_column_options_near_cell(field)
+            if not options:
+                options = self._extract_sheet_column_options(field)
+
+            if options:
+                field.options = options
+                field.field_type = FieldType.SELECT
+                if field.default_value is None:
+                    field.default_value = field.options[0].value
+
+    def _should_apply_fallback(self, field: RaterField) -> bool:
+        """Apply fallback only to rating-impact fields and skip known non-rating fields."""
+        if not field.impacts_output:
+            return False
+
+        name_lower = field.name.lower()
+        label_lower = field.label.lower()
+        skip_names = {
+            "name_of_insured",
+            "insured_name",
+            "business_address",
+            "business_address_city",
+            "business_address_state",
+            "business_address_zip",
+            "business_phone",
+            "business_email",
+            "business_web_url",
+        }
+        if name_lower in skip_names:
+            return False
+
+        if any(k in name_lower or k in label_lower for k in (
+            "address", "phone", "email", "url", "web", "insured", "contact"
+        )):
+            return False
+
+        return True
+
+    def _extract_workbook_fallback_options(self, field: RaterField) -> list[FieldOption]:
+        """Match field to workbook-wide dropdown candidates and build options."""
+        candidates = self._get_workbook_dropdown_candidates()
+        if not candidates:
+            return []
+
+        for candidate in candidates:
+            header = candidate.get("header", "")
+            if not self._candidate_matches_field(field, candidate, header):
+                continue
+
+            values = candidate.get("values", [])
+            label_values = candidate.get("label_values", [])
+            paired_rows = candidate.get("paired_rows", [])
+            options = self._build_options_from_candidate(values, label_values, field, paired_rows)
+            if options:
+                return options
+
+        return []
+
+    def _get_workbook_dropdown_candidates(self) -> list[dict[str, Any]]:
+        """Scan all sheets for dropdown-friendly columns once per parser."""
+        if self._workbook_dropdown_candidates:
+            return self._workbook_dropdown_candidates
+
+        candidates: list[dict[str, Any]] = []
+        try:
+            for sheet_name in self.wb_data.sheetnames:
+                ws = self.wb_data[sheet_name]
+                max_row = min(ws.max_row or 0, 500)
+                max_col = min(ws.max_column or 0, 60)
+                if max_row < 2 or max_col < 1:
+                    continue
+
+                rows = list(ws.iter_rows(min_row=1, max_row=max_row,
+                                         min_col=1, max_col=max_col,
+                                         values_only=True))
+                if not rows:
+                    continue
+
+                header_row = rows[0]
+                for col_idx in range(0, max_col):
+                    header = header_row[col_idx] if col_idx < len(header_row) else None
+                    header_row_idx = 0
+                    if not isinstance(header, str) or not header.strip():
+                        header = None
+                        for idx in range(0, min(5, len(rows))):
+                            candidate_header = rows[idx][col_idx] if col_idx < len(rows[idx]) else None
+                            if isinstance(candidate_header, str) and candidate_header.strip():
+                                header = candidate_header
+                                header_row_idx = idx
+                                break
+
+                    data_rows = rows[header_row_idx + 1:] if header is not None else rows
+                    col_vals = [r[col_idx] if col_idx < len(r) else None for r in data_rows]
+                    non_empty = [v for v in col_vals if v is not None and str(v).strip() != ""]
+                    if not non_empty:
+                        continue
+                    non_empty_ratio = len(non_empty) / max(len(col_vals), 1)
+                    if non_empty_ratio < 0.6:
+                        continue
+
+                    unique_vals = self._unique_values(non_empty)
+                    if len(unique_vals) < 2 or len(unique_vals) > 50:
+                        continue
+
+                    avg_len = self._average_string_length(unique_vals)
+                    if avg_len is not None and avg_len >= 40:
+                        continue
+
+                    if not self._values_consistent(unique_vals):
+                        continue
+
+                    label_values = []
+                    paired_rows = []
+                    if col_idx + 1 < max_col:
+                        right_col = [r[col_idx + 1] if (col_idx + 1) < len(r) else None for r in data_rows]
+                        label_values = [v for v in right_col if v is not None and str(v).strip() != ""]
+                        for idx, val in enumerate(col_vals):
+                            lbl = right_col[idx] if idx < len(right_col) else None
+                            if val is None or str(val).strip() == "":
+                                continue
+                            if lbl is None or str(lbl).strip() == "":
+                                continue
+                            paired_rows.append((val, lbl))
+
+                    candidates.append({
+                        "sheet": sheet_name,
+                        "col_idx": col_idx,
+                        "header": str(header).strip() if header is not None else "",
+                        "values": unique_vals,
+                        "label_values": label_values,
+                        "paired_rows": paired_rows,
+                    })
+
+                # Headerless list-block scanning (fallback)
+                for col_idx in range(1, max_col + 1):
+                    block_start = None
+                    block_values = []
+                    for row_idx in range(1, max_row + 1):
+                        cell_val = ws.cell(row=row_idx, column=col_idx).value
+                        is_empty = cell_val is None or (isinstance(cell_val, str) and cell_val.strip() == "")
+                        if not is_empty:
+                            if block_start is None:
+                                block_start = row_idx
+                                block_values = []
+                            block_values.append(cell_val)
+                        if is_empty or row_idx == max_row:
+                            if block_start is not None:
+                                if len(block_values) >= 2:
+                                    unique_vals = self._unique_values(block_values)
+                                    if 2 <= len(unique_vals) <= 50 and self._values_consistent(unique_vals):
+                                        header = self._infer_block_header(ws, col_idx, block_start)
+                                        label_values = []
+                                        paired_rows = []
+                                        if col_idx + 1 <= max_col:
+                                            for offset, val in enumerate(block_values):
+                                                label_cell = ws.cell(row=block_start + offset, column=col_idx + 1).value
+                                                if label_cell is None or str(label_cell).strip() == "":
+                                                    continue
+                                                label_values.append(label_cell)
+                                                paired_rows.append((val, label_cell))
+                                        candidates.append({
+                                            "sheet": sheet_name,
+                                            "col_idx": col_idx - 1,
+                                            "header": header,
+                                            "values": unique_vals,
+                                            "label_values": label_values,
+                                            "paired_rows": paired_rows,
+                                        })
+                                block_start = None
+                                block_values = []
+        except Exception:
+            pass
+
+        self._workbook_dropdown_candidates = candidates
+        return candidates
+
+    def _infer_block_header(self, ws: Worksheet, col_idx: int, start_row: int) -> str:
+        """Infer a header label for a list block by scanning nearby cells."""
+        for offset in range(1, 4):
+            row_idx = start_row - offset
+            if row_idx < 1:
+                break
+            cell_val = ws.cell(row=row_idx, column=col_idx).value
+            if isinstance(cell_val, str) and cell_val.strip():
+                return cell_val.strip()
+            left_val = ws.cell(row=row_idx, column=max(1, col_idx - 1)).value
+            if isinstance(left_val, str) and left_val.strip():
+                return left_val.strip()
+
+        left_val = ws.cell(row=start_row, column=max(1, col_idx - 1)).value
+        if isinstance(left_val, str) and left_val.strip():
+            return left_val.strip()
+
+        return ""
+
+    def _build_options_from_candidate(
+        self,
+        values: list[Any],
+        label_values: list[Any],
+        field: RaterField,
+        paired_rows: list[tuple[Any, Any]] | None = None,
+    ) -> list[FieldOption]:
+        """Build FieldOption list with value-label mapping if available."""
+        filtered_values = self._filter_dropdown_values(values)
+        if len(filtered_values) < 2 or len(filtered_values) > 50:
+            return []
+        if self._looks_like_header_list(filtered_values):
+            return []
+
+        if self._values_are_small_ints(filtered_values):
+            if paired_rows:
+                options = []
+                seen = set()
+                for val, lbl in paired_rows:
+                    if val in seen:
+                        continue
+                    if lbl is None or str(lbl).strip() == "":
+                        continue
+                    options.append(FieldOption(label=str(lbl), value=val))
+                    seen.add(val)
+                if options:
+                    return options
+
+            labels = self._filter_dropdown_values(label_values, allow_numeric=False)
+            if labels and len(labels) >= len(filtered_values):
+                options = []
+                for idx, val in enumerate(filtered_values):
+                    lbl = labels[idx] if idx < len(labels) else None
+                    if lbl is None:
+                        continue
+                    options.append(FieldOption(label=str(lbl), value=val))
+                return options
+
+        return [FieldOption(label=str(v), value=v) for v in filtered_values]
+
+    def _candidate_matches_field(
+        self,
+        field: RaterField,
+        candidate: dict[str, Any],
+        header: str,
+    ) -> bool:
+        """Match field to a candidate using header text or default value presence."""
+        if header and self._header_matches_field(field, header):
+            return True
+
+        values = candidate.get("values", [])
+        if self._field_has_keyword(field, "state") and self._looks_like_state_codes(values):
+            return True
+        if self._field_has_keyword(field, "deductible") and self._looks_like_currency_values(values):
+            return True
+
+        if not header:
+            default_val = field.default_value
+            if default_val is not None and default_val in values:
+                return True
+            label_values = candidate.get("label_values", [])
+            if isinstance(default_val, str) and default_val in label_values:
+                return True
+            return False
+
+        default_val = field.default_value
+        if default_val is not None and default_val in values:
+            return True
+
+        label_values = candidate.get("label_values", [])
+        if isinstance(default_val, str) and default_val in label_values:
+            return True
+
+        return False
+
+    def _field_has_keyword(self, field: RaterField, keyword: str) -> bool:
+        name_lower = field.name.lower()
+        label_lower = field.label.lower()
+        return keyword in name_lower or keyword in label_lower
+
+    def _looks_like_state_codes(self, values: list[Any]) -> bool:
+        codes = [v for v in values if isinstance(v, str) and v.strip()]
+        if len(codes) < 2:
+            return False
+        valid = 0
+        for v in codes:
+            text = v.strip()
+            if len(text) == 2 and text.isalpha() and text.upper() == text:
+                valid += 1
+        return (valid / max(len(codes), 1)) >= 0.6
+
+    def _looks_like_currency_values(self, values: list[Any]) -> bool:
+        if not values:
+            return False
+        hits = 0
+        for v in values:
+            if isinstance(v, (int, float)):
+                if v >= 0:
+                    hits += 1
+                continue
+            if isinstance(v, str):
+                text = v.strip()
+                if any(ch.isdigit() for ch in text) and ("$" in text or "-" in text):
+                    hits += 1
+        return (hits / max(len(values), 1)) >= 0.6
+
+    def _looks_like_header_list(self, values: list[Any]) -> bool:
+        """Detect header-like lists to avoid misclassifying column headers as options."""
+        if not values:
+            return False
+        string_vals = [v for v in values if isinstance(v, str)]
+        if len(string_vals) < 2:
+            return False
+
+        long_wordy = sum(1 for v in string_vals if len(v.split()) > 4)
+        if (long_wordy / max(len(string_vals), 1)) >= 0.6:
+            return True
+
+        header_terms = (
+            "state of risk", "class description", "base rate", "rating codes",
+            "class", "rate", "rating", "coverage", "deductible", "premium",
+        )
+        header_like = 0
+        matched_terms: set[str] = set()
+        for v in string_vals:
+            text = v.strip().lower()
+            for term in header_terms:
+                if term in text:
+                    header_like += 1
+                    matched_terms.add(term)
+                    break
+
+        deductible_like = sum(1 for v in string_vals if "deductible" in v.lower() and not any(ch.isdigit() for ch in v))
+        if (deductible_like / max(len(string_vals), 1)) >= 0.6:
+            return True
+
+        ratio = header_like / max(len(string_vals), 1)
+        return ratio >= 0.4 and len(matched_terms) >= 3
+
+    def _extract_column_options_near_cell(self, field: RaterField) -> list[FieldOption]:
+        """Collect unique values from the same column near the input cell."""
+        try:
+            ws = self.wb_data[field.sheet]
+            cell_ref = field.cell_ref.replace("$", "")
+            m = re.match(r"^([A-Z]+)(\d+)$", cell_ref)
+            if not m:
+                return []
+            col_letters, row_str = m.group(1), m.group(2)
+            col_idx = column_index_from_string(col_letters)
+            row_idx = int(row_str)
+
+            max_row = ws.max_row or row_idx
+            min_row = max(1, row_idx - 50)
+            max_row = min(max_row, row_idx + 50)
+
+            values = []
+            for r in range(min_row, max_row + 1):
+                if r == row_idx:
+                    continue
+                val = ws.cell(row=r, column=col_idx).value
+                if val is None:
+                    continue
+                if isinstance(val, str) and val.strip() == "":
+                    continue
+                values.append(val)
+
+            return self._values_to_options(values, field)
+        except Exception:
+            return []
+
+    def _extract_sheet_column_options(self, field: RaterField) -> list[FieldOption]:
+        """Scan the entire sheet for matching header columns and extract options."""
+        candidates = self._get_sheet_dropdown_candidates(field.sheet)
+        if not candidates:
+            return []
+
+        for header, values in candidates.items():
+            if self._header_matches_field(field, header):
+                return self._values_to_options(values, field)
+
+        return []
+
+    def _get_sheet_dropdown_candidates(self, sheet_name: str) -> dict[str, list[Any]]:
+        """Build or reuse column candidates with dropdown-friendly values."""
+        if sheet_name in self._sheet_dropdown_candidates:
+            return self._sheet_dropdown_candidates[sheet_name]
+
+        candidates: dict[str, list[Any]] = {}
+        try:
+            ws = self.wb_data[sheet_name]
+            max_row = min(ws.max_row or 0, 500)
+            max_col = min(ws.max_column or 0, 50)
+            if max_row < 2 or max_col < 1:
+                self._sheet_dropdown_candidates[sheet_name] = candidates
+                return candidates
+
+            rows = list(ws.iter_rows(min_row=1, max_row=max_row,
+                                     min_col=1, max_col=max_col,
+                                     values_only=True))
+            if not rows:
+                self._sheet_dropdown_candidates[sheet_name] = candidates
+                return candidates
+
+            header_row = rows[0]
+            for col_idx in range(0, max_col):
+                header = header_row[col_idx] if col_idx < len(header_row) else None
+                if not isinstance(header, str) or not header.strip():
+                    continue
+
+                col_vals = [r[col_idx] if col_idx < len(r) else None for r in rows[1:]]
+                non_empty = [v for v in col_vals if v is not None and str(v).strip() != ""]
+                if not non_empty:
+                    continue
+                empty_ratio = 1.0 - (len(non_empty) / max(len(col_vals), 1))
+                if empty_ratio > 0.8:
+                    continue
+
+                unique_vals = self._unique_values(non_empty)
+                if len(unique_vals) > 100:
+                    continue
+                if len(unique_vals) < 2 or len(unique_vals) > 50:
+                    continue
+                if not self._values_consistent(unique_vals):
+                    continue
+
+                candidates[str(header).strip()] = unique_vals
+        except Exception:
+            pass
+
+        self._sheet_dropdown_candidates[sheet_name] = candidates
+        return candidates
+
+    def _header_matches_field(self, field: RaterField, header: str) -> bool:
+        """Match field name/label to a column header string."""
+        def _norm(text: str) -> str:
+            return re.sub(r"[^a-z0-9]+", "_", text.lower()).strip("_")
+
+        header_norm = _norm(header)
+        if not header_norm:
+            return False
+
+        name_norm = _norm(field.name)
+        label_norm = _norm(field.label)
+
+        return (
+            name_norm == header_norm
+            or label_norm == header_norm
+            or name_norm in header_norm
+            or header_norm in name_norm
+            or label_norm in header_norm
+            or header_norm in label_norm
+        )
+
+    def _filter_dropdown_values(self, values: list[Any], allow_numeric: bool = True) -> list[Any]:
+        """Filter out label-like or long values before building options."""
+        filtered = []
+        for v in values:
+            if v is None:
+                continue
+            if isinstance(v, str):
+                text = v.strip()
+                if not text:
+                    continue
+                if text.endswith(":"):
+                    continue
+                if len(text) > 50:
+                    continue
+                if re.match(r"^_+$", text):
+                    continue
+                if sum(c.isalnum() for c in text) < 2:
+                    continue
+                if len(text.split()) > 4:
+                    continue
+                if self._contains_blocked_words(text):
+                    continue
+                if self._looks_like_sentence(text):
+                    continue
+                filtered.append(text)
+            else:
+                if not allow_numeric:
+                    continue
+                filtered.append(v)
+        return filtered
+
+    def _contains_blocked_words(self, text: str) -> bool:
+        lowered = text.lower()
+        return any(word in lowered for word in (
+            "address", "phone", "email", "policy", "coverage", "signature",
+            "profile", "history", "changes", "industry", "internal",
+            "management", "regulatory", "credentials", "disciplinary",
+            "staff", "operations",
+        ))
+
+    def _looks_like_sentence(self, text: str) -> bool:
+        words = [w for w in text.split() if w]
+        if len(words) >= 6:
+            return True
+        return False
+
+    def _values_are_small_ints(self, values: list[Any]) -> bool:
+        if not values:
+            return False
+        for v in values:
+            if isinstance(v, bool):
+                return False
+            if not isinstance(v, (int, float)):
+                return False
+            if float(v) != int(v):
+                return False
+            if abs(int(v)) > 1000:
+                return False
+        return True
+
+    def _average_string_length(self, values: list[Any]) -> float | None:
+        lengths = [len(v.strip()) for v in values if isinstance(v, str) and v.strip()]
+        if not lengths:
+            return None
+        return sum(lengths) / len(lengths)
+
+    def _unique_values(self, values: list[Any]) -> list[Any]:
+        seen = set()
+        unique_vals = []
+        for v in values:
+            if v in seen:
+                continue
+            seen.add(v)
+            unique_vals.append(v)
+        return unique_vals
+
+    def _values_consistent(self, values: list[Any]) -> bool:
+        if not values:
+            return False
+
+        has_str = any(isinstance(v, str) for v in values)
+        has_num = any(isinstance(v, (int, float)) and not isinstance(v, bool) for v in values)
+
+        if has_str and has_num:
+            return False
+
+        if has_str:
+            for v in values:
+                if not isinstance(v, str):
+                    return False
+                if len(v.strip()) > 60:
+                    return False
+            return True
+
+        if has_num:
+            for v in values:
+                if not isinstance(v, (int, float)) or isinstance(v, bool):
+                    return False
+                if abs(float(v)) > 1000:
+                    return False
+            return True
+
+        return False
+
+    def _values_to_options(self, values: list[Any], field: RaterField) -> list[FieldOption]:
+        """Convert values into FieldOption list if dropdown-safe."""
+        unique_vals = self._unique_values(values)
+        if len(unique_vals) < 2 or len(unique_vals) > 50:
+            return []
+        if not self._values_consistent(unique_vals):
+            return []
+
+        filtered_vals = self._filter_dropdown_values(unique_vals)
+        if len(filtered_vals) < 2:
+            return []
+        if self._looks_like_header_list(filtered_vals):
+            return []
+
+        options = []
+        for v in filtered_vals:
+            if isinstance(v, str) and field.label and v.strip().lower() == field.label.strip().lower():
+                continue
+            options.append(FieldOption(label=str(v), value=v))
+        return options
 
     def _extract_lookup_tables(self):
         """

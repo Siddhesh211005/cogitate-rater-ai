@@ -11,7 +11,7 @@ interface Props {
 }
 
 function isRatingInput(field: RaterField): boolean {
-  return field.impacts_output !== false;
+  return true;
 }
 
 export default function DynamicForm({ raterId, schema }: Props) {

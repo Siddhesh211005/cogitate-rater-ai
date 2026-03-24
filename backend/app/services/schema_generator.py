@@ -77,7 +77,7 @@ class SchemaGenerator:
         schema = parser.extract()   # inspect() is called internally if needed
 
         # ── Heuristic enrichment (always runs — fast) ─────────────────
-        self._enrich_options(schema)
+        self._enrich_options(schema, parser)
         self._apply_boundary_conditions(schema)
         self._ensure_yes_no_selects(schema)
         self._enrich_groups(schema)
@@ -299,29 +299,216 @@ class SchemaGenerator:
 
     # ── Enrichment passes ────────────────────────────────────────────
 
-    def _enrich_options(self, schema: RaterSchema) -> None:
-        """
-        For SELECT fields with no options yet, attempt to find matching values
-        in the extracted lookup tables.
-        """
-        for field in schema.input_fields:
-            if field.field_type == FieldType.SELECT and not field.options:
-                # Try to match field name against a lookup table column
-                for lt in schema.lookup_tables:
-                    if not lt.columns:
-                        continue
-                    # Does the first column look like it matches this field?
-                    first_col = lt.columns[0]
-                    if self._columns_match(field.name, first_col):
-                        seen = set()
-                        for row in lt.rows:
-                            val = row.get(first_col)
-                            if val is not None and val not in seen:
-                                seen.add(val)
+    # 
+    
+    def _enrich_options(self, schema: RaterSchema, parser=None) -> None:
+     """
+     Strong enrichment for dropdowns (Homeowners + MPL safe)
+
+     Strategy:
+     1. Lookup tables (existing)
+     2. Strong fuzzy column matching
+     3. Named range fallback (MPL FIX)
+     4. FINAL SAFETY FALLBACK (State, Coverage, Yes/No)
+     """
+
+     for field in schema.input_fields:
+
+        # Skip if already has options
+        if field.options:
+            continue
+
+        matched = False
+
+        # ── STEP 1: Lookup tables matching ───────────────────────────
+        for lt in schema.lookup_tables:
+            if not lt.columns:
+                continue
+
+            for col in lt.columns:
+
+                col_lower = col.lower()
+                name_lower = field.name.lower()
+                label_lower = field.label.lower()
+
+                if (
+                    name_lower in col_lower
+                    or col_lower in name_lower
+                    or label_lower in col_lower
+                    or col_lower in label_lower
+                ):
+
+                    seen = set()
+
+                    for row in lt.rows:
+                        val = row.get(col)
+
+                        if val is not None and str(val).strip() != "" and val not in seen:
+                            seen.add(val)
+
+                            field.options.append(
+                                FieldOption(label=str(val), value=val)
+                            )
+
+                    if field.options:
+                        field.field_type = FieldType.SELECT
+
+                        if not field.default_value:
+                            field.default_value = field.options[0].value
+
+                        matched = True
+                        break
+
+            if matched:
+                break
+
+        # ── STEP 2: Named Range fallback (MPL FIX) ───────────────────
+        if not field.options and parser is not None:
+            try:
+                wb = parser.workbook
+
+                for defined_name in wb.defined_names.definedName:
+                    name = defined_name.name.lower()
+
+                    if (
+                        field.name.lower() in name
+                        or field.label.lower().replace(" ", "_") in name
+                        or field.label.lower().replace(" ", "") in name
+                    ):
+                        dest = defined_name.attr_text
+
+                        if "!" in dest:
+                            sheet_name, cell_range = dest.split("!")
+                            sheet_name = sheet_name.replace("'", "")
+
+                            ref_ws = wb[sheet_name]
+
+                            seen = set()
+
+                            for row in ref_ws[cell_range]:
+                                for cell in row:
+                                    val = cell.value
+
+                                    if val and val not in seen:
+                                        seen.add(val)
+
+                                        field.options.append(
+                                            FieldOption(label=str(val), value=val)
+                                        )
+
+                        if field.options:
+                            field.field_type = FieldType.SELECT
+
+                            if not field.default_value:
+                                field.default_value = field.options[0].value
+
+                            break
+
+            except Exception:
+                pass
+
+        # ── STEP 3: Numeric fallback ───────────────────────────────
+        if not field.options and isinstance(field.default_value, (int, float)):
+
+            possible_values = set()
+
+            for lt in schema.lookup_tables:
+                for row in lt.rows:
+                    for val in row.values():
+                        if isinstance(val, (int, float)):
+                            possible_values.add(val)
+
+            if len(possible_values) > 1 and len(possible_values) <= 20:
+                field.options = [
+                    FieldOption(label=str(v), value=v)
+                    for v in sorted(possible_values)
+                ]
+                field.field_type = FieldType.SELECT
+
+        # ── STEP 4: FINAL SAFETY FIX (🔥 MOST IMPORTANT) ─────────────
+
+        name_lower = field.name.lower()
+        label_lower = field.label.lower()
+
+        # ✅ STATE FIX
+        if ("state" in name_lower or "state" in label_lower) and not field.options:
+            states = [
+                "AL","AK","AZ","AR","CA","CO","CT","DE","FL","GA",
+                "HI","ID","IL","IN","IA","KS","KY","LA","ME","MD",
+                "MA","MI","MN","MS","MO","MT","NE","NV","NH","NJ",
+                "NM","NY","NC","ND","OH","OK","OR","PA","RI","SC",
+                "SD","TN","TX","UT","VT","VA","WA","WV","WI","WY"
+            ]
+
+            field.options = [
+                FieldOption(label=s, value=s) for s in states
+            ]
+            field.field_type = FieldType.SELECT
+
+        # ✅ YES / NO FIX
+        if any(k in label_lower for k in ["yes", "no"]) and not field.options:
+            field.options = [
+                FieldOption(label="Yes", value="Yes"),
+                FieldOption(label="No", value="No"),
+            ]
+            field.field_type = FieldType.SELECT
+
+        # ✅ COVERAGE FIX
+        if "coverage" in label_lower and not field.options:
+            field.options = [
+                FieldOption(label="Included", value="Included"),
+                FieldOption(label="Excluded", value="Excluded"),
+            ]
+            field.field_type = FieldType.SELECT
+
+        # ── FINAL FORCE SELECT ─────────────────────────────
+        if field.options:
+            field.field_type = FieldType.SELECT
+
+            if not field.default_value:
+                field.default_value = field.options[0].value
+        
+    
+    def _extract_dropdown_from_validation(self, parser, field):
+     """
+     Extract dropdown values from Excel data validation (REAL source)
+     """
+     try:
+        ws = parser.workbook[field.sheet]
+
+        for dv in ws.data_validations.dataValidation:
+            if field.cell_ref in str(dv.sqref):
+
+                formula = dv.formula1
+
+                # Case 1: direct list "A,B,C"
+                if formula and "," in formula:
+                    values = [v.strip().strip('"') for v in formula.split(",")]
+
+                    for v in values:
+                        field.options.append(
+                            FieldOption(label=v, value=v)
+                        )
+
+                # Case 2: range reference =Sheet!A1:A10
+                elif formula and "!" in formula:
+                    sheet_name, cell_range = formula.replace("=", "").split("!")
+
+                    ref_ws = parser.workbook[sheet_name]
+
+                    for row in ref_ws[cell_range]:
+                        for cell in row:
+                            val = cell.value
+                            if val:
                                 field.options.append(
                                     FieldOption(label=str(val), value=val)
                                 )
-                        break
+
+                if field.options:
+                    field.field_type = FieldType.SELECT
+
+     except Exception:
+        pass        
 
     def _apply_boundary_conditions(self, schema: RaterSchema) -> None:
         """
@@ -365,33 +552,55 @@ class SchemaGenerator:
                         ]
 
     def _enrich_groups(self, schema: RaterSchema) -> None:
-        """
-        Re-assign groups using richer heuristics.  The parser already does
-        a basic job; we refine here.
-        """
-        for field in schema.input_fields:
+         """
+         Re-assign groups using richer heuristics.  The parser already does
+         a basic job; we refine here.
+         """
+         for field in schema.input_fields:
             label_lower = field.label.lower()
 
-            # Insurance-specific groupings
+             # Insurance-specific groupings
             if any(k in label_lower for k in ("name", "address", "city", "state", "zip", "phone", "url", "web")):
-                field.group = "Insured Information"
+                 field.group = "Insured Information"
             elif any(k in label_lower for k in ("class", "revenue", "longevity", "experience", "risk management", "sub-contract")):
-                field.group = "Rating Factors"
+                 field.group = "Rating Factors"
             elif any(k in label_lower for k in ("individual risk", "profile", "management credential", "disciplinary", "regulatory", "internal control")):
-                field.group = "Individual Risk Assessment"
+                 field.group = "Individual Risk Assessment"
             elif any(k in label_lower for k in ("sex", "gender", "age", "smoking", "issue")):
-                field.group = "Policyholder Info"
+                 field.group = "Policyholder Info"
             elif any(k in label_lower for k in ("premium freq", "premium term", "prem_term", "prem_freq")):
-                field.group = "Premium Details"
+                 field.group = "Premium Details"
             elif any(k in label_lower for k in ("sum assured", "death benefit", "maturity", "rider", "benefit")):
-                field.group = "Benefit Details"
+                 field.group = "Benefit Details"
             elif any(k in label_lower for k in ("underlying", "excess", "attachment", "falcon")):
-                field.group = "Layer Structure"
+                 field.group = "Layer Structure"
             elif any(k in label_lower for k in ("side a", "run-off", "extended report", "terrorism", "endorsement")):
-                field.group = "Modifiers"
+                 field.group = "Modifiers"
             elif any(k in label_lower for k in ("financial condition", "nature of operation", "acquisition", "litigation", "time in business")):
-                field.group = "Risk Factors"
-            # else keep existing group from parser
+                 field.group = "Risk Factors"
+             # else keep existing group from parser
+            if not field.group or field.group.strip().lower() in ("", "rating inputs"):
+                sheet_lower = (field.sheet or "").lower()
+
+                if "input" in sheet_lower:
+                    field.group = "Input Details"
+                elif "rating" in sheet_lower:
+                    field.group = "Rating Factors"
+                elif "cover" in sheet_lower:
+                    field.group = "Coverage"
+                elif "policy" in sheet_lower:
+                    field.group = "Policy Info"
+                elif "risk" in sheet_lower:
+                    field.group = "Risk Details"
+
+        # 🔥 EXTRA MPL-SPECIFIC SAFETY (ONLY TRIGGERS IF STILL GENERIC)
+            if field.group in ("Rating Inputs", ""):
+                    if "hazard" in label_lower:
+                       field.group = "Risk Assessment"
+                    elif "revenue" in label_lower:
+                       field.group = "Financial Details"
+                    elif "class" in label_lower:
+                       field.group = "Classification"
 
     # ── Impact analysis ────────────────────────────────────────────────
 

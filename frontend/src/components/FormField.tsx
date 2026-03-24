@@ -16,7 +16,9 @@ export default function FormField({ field, value, onChange }: Props) {
   const renderInput = () => {
     switch (field.field_type) {
       case "select":
-        return (
+      case "text": 
+        if (field.options && field.options.length > 0){
+           return (
           <select
             id={id}
             className={baseInput}
@@ -31,6 +33,8 @@ export default function FormField({ field, value, onChange }: Props) {
             ))}
           </select>
         );
+        }
+        
 
       case "number":
         return (
