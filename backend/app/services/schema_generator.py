@@ -113,7 +113,14 @@ class SchemaGenerator:
         self._run_llm_inline(schema, Path(file_path))
 
     def _run_llm_inline(self, schema: RaterSchema, file_path: Path) -> None:
-        """Execute LLM analyzer + chain sequentially (slow)."""
+        """Execute LLM analyzer + chain sequentially (slow).
+
+        FAIL-FAST: If llm_analyzer returns None (quota exhaustion, LLM
+        unavailable, or bad output), we skip llm_chain entirely — there
+        is no point sending more LLM requests when the first phase already
+        failed.  This guarantees the method always completes.
+        """
+        llm_result = None
         try:
             from app.services.llm_analyzer import llm_analyzer
             llm_result = llm_analyzer.analyze(schema)
@@ -121,9 +128,17 @@ class SchemaGenerator:
                 self._merge_llm_results(schema, llm_result)
                 logger.info("LLM analysis merged into schema for %s", schema.rater_name)
             else:
-                logger.info("LLM analysis unavailable — using heuristics only")
+                logger.info("Falling back to heuristics — LLM analysis returned no results")
         except Exception as e:
-            logger.warning("LLM analysis failed, using heuristics: %s", e)
+            logger.warning("LLM analysis failed, falling back to heuristics: %s", e)
+
+        # ── GUARD: skip llm_chain if analyzer failed ─────────────────
+        if not llm_result:
+            logger.info(
+                "Skipping llm_chain for %s — llm_analyzer did not produce results",
+                schema.rater_name,
+            )
+            return
 
         try:
             self._run_llm_chain(schema, file_path)

@@ -37,12 +37,16 @@ FORMULA_TRANSLATION_MIN_CONFIDENCE: float = float(os.environ.get("FORMULA_TRANSL
 VALIDATION_TOLERANCE: float = float(os.environ.get("VALIDATION_TOLERANCE", "0.01"))
 
 # ── LLM (parse-time analysis) ────────────────────────────────────────────
-# Supported providers: "google" (Gemini, free tier) or "openai"
+# Supported providers: "google" (Gemini), "openai", or "ollama" (local, no API key needed)
 LLM_PROVIDER: str = os.environ.get("LLM_PROVIDER", "google")
 LLM_API_KEY: str = os.environ.get("LLM_API_KEY", "")
-# Model names — sensible free-tier defaults
-LLM_MODEL_GOOGLE: str = os.environ.get("LLM_MODEL_GOOGLE", "gemini-2.0-flash")
+# Model names — sensible defaults per provider
+LLM_MODEL_GOOGLE: str = os.environ.get("LLM_MODEL_GOOGLE", "gemini-3.1-pro-preview")
 LLM_MODEL_OPENAI: str = os.environ.get("LLM_MODEL_OPENAI", "gpt-4o-mini")
+# Ollama local model (run `ollama pull llama3.1:8b` to download)
+LLM_MODEL_OLLAMA: str = os.environ.get("LLM_MODEL_OLLAMA", "llama3.1:8b")
+# Ollama server base URL (default: local)
+OLLAMA_BASE_URL: str = os.environ.get("OLLAMA_BASE_URL", "http://localhost:11434")
 # Set to False to skip LLM analysis entirely (pure heuristic fallback)
 LLM_ENABLED: bool = os.environ.get("LLM_ENABLED", "true").lower() in ("1", "true", "yes")
 

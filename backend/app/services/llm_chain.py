@@ -18,6 +18,9 @@ Orchestrates a 3-step LLM chain that runs ONCE at upload time:
 
 Results are saved as calculation_metadata.json alongside schema.json.
 NO LLM calls happen at runtime — only at upload time.
+
+IMPORTANT: All LLM calls go through llm_analyzer.call_llm_with_retry()
+which enforces the global LLM_AVAILABLE flag and fail-fast on quota errors.
 """
 
 from __future__ import annotations
@@ -178,9 +181,13 @@ Return a JSON object:
 
 def _get_llm():
     """Get an LLM instance. Returns None if unavailable."""
-    from app.config import LLM_API_KEY, LLM_MODEL_GOOGLE, LLM_MODEL_OPENAI, LLM_PROVIDER
+    from app.config import (
+        LLM_API_KEY, LLM_MODEL_GOOGLE, LLM_MODEL_OLLAMA, LLM_MODEL_OPENAI,
+        LLM_PROVIDER, OLLAMA_BASE_URL,
+    )
 
-    if not LLM_API_KEY:
+    # Ollama is local — no API key required
+    if LLM_PROVIDER != "ollama" and not LLM_API_KEY:
         return None
 
     try:
@@ -197,6 +204,14 @@ def _get_llm():
                 model=LLM_MODEL_OPENAI,
                 api_key=LLM_API_KEY,
                 temperature=0.1,
+            )
+        elif LLM_PROVIDER == "ollama":
+            from langchain_ollama import ChatOllama
+            return ChatOllama(
+                model=LLM_MODEL_OLLAMA,
+                base_url=OLLAMA_BASE_URL,
+                temperature=0.1,
+                format="json",  # enforce JSON output mode
             )
     except Exception as e:
         logger.warning("Failed to initialize LLM for chain: %s", e)
@@ -223,6 +238,9 @@ class LLMChain:
     3-step LLM chain for upload-time analysis.
     Called from SchemaGenerator after initial parse and enrichment.
     Results are saved as CalculationMetadata for runtime use.
+
+    GUARD: All LLM calls go through llm_analyzer.call_llm_with_retry()
+    which checks the global LLM_AVAILABLE flag and fails fast on quota.
     """
 
     def run(self, schema: RaterSchema, workbook_path: Path) -> ChainResult:
@@ -232,11 +250,17 @@ class LLMChain:
         Falls back gracefully if LLM is unavailable.
         """
         from app.config import CHAIN_ENABLED
+        from app.services.llm_analyzer import LLM_AVAILABLE
 
         result = ChainResult()
 
         if not CHAIN_ENABLED:
             logger.info("LLM chain disabled via config")
+            return result
+
+        # ── GUARD: check global LLM availability ─────────────────────
+        if not LLM_AVAILABLE:
+            logger.info("Skipping llm_chain — LLM globally disabled due to quota exhaustion")
             return result
 
         llm = _get_llm()
@@ -246,6 +270,12 @@ class LLMChain:
 
         # Step 1: Classify outputs
         try:
+            # Re-check before each step
+            from app.services.llm_analyzer import LLM_AVAILABLE as _avail
+            if not _avail:
+                logger.info("Skipping llm_chain Step 1 — LLM disabled due to quota exhaustion")
+                return result
+
             classifications = self._step1_identify_outputs(llm, schema)
             result.output_classifications = classifications
             logger.info(
@@ -260,22 +290,30 @@ class LLMChain:
 
         # Step 2: Build dependency graph
         try:
-            dep_graph = self._step2_build_dependencies(llm, schema, result.output_classifications)
-            result.dependency_graph = dep_graph
-            logger.info("Chain Step 2 complete: %d output dependency maps", len(dep_graph))
+            from app.services.llm_analyzer import LLM_AVAILABLE as _avail
+            if not _avail:
+                logger.info("Skipping llm_chain Step 2 — LLM disabled due to quota exhaustion")
+            else:
+                dep_graph = self._step2_build_dependencies(llm, schema, result.output_classifications)
+                result.dependency_graph = dep_graph
+                logger.info("Chain Step 2 complete: %d output dependency maps", len(dep_graph))
         except Exception as e:
             logger.warning("Chain Step 2 (dependency graph) failed: %s", e)
             result.chain_errors.append(f"Step 2 failed: {e}")
 
         # Step 3: Translate unsupported formulas
         try:
-            translations = self._step3_translate_formulas(llm, schema, workbook_path)
-            result.formula_translations = translations
-            logger.info(
-                "Chain Step 3 complete: %d formula translations (%d validated)",
-                len(translations),
-                sum(1 for t in translations if t.validated),
-            )
+            from app.services.llm_analyzer import LLM_AVAILABLE as _avail
+            if not _avail:
+                logger.info("Skipping llm_chain Step 3 — LLM disabled due to quota exhaustion")
+            else:
+                translations = self._step3_translate_formulas(llm, schema, workbook_path)
+                result.formula_translations = translations
+                logger.info(
+                    "Chain Step 3 complete: %d formula translations (%d validated)",
+                    len(translations),
+                    sum(1 for t in translations if t.validated),
+                )
         except Exception as e:
             logger.warning("Chain Step 3 (formula translation) failed: %s", e)
             result.chain_errors.append(f"Step 3 failed: {e}")
@@ -290,6 +328,7 @@ class LLMChain:
     ) -> list[OutputClassification]:
         """Classify output fields as final/intermediate/display."""
         from langchain_core.messages import HumanMessage, SystemMessage
+        from app.services.llm_analyzer import call_llm_with_retry
 
         # Build context
         sheets_json = json.dumps([
@@ -333,7 +372,19 @@ class LLMChain:
         ]
 
         logger.info("Chain Step 1: calling LLM to classify %d outputs…", len(schema.output_fields))
-        response = llm.invoke(messages)
+
+        response = call_llm_with_retry(llm, messages)
+        if response is None:
+            logger.warning("Chain Step 1: LLM call returned None — using default classifications")
+            # Return default: all outputs as "display"
+            return [
+                OutputClassification(
+                    name=f.name, cell_ref=f.cell_ref, sheet=f.sheet,
+                    category="display", reasoning="LLM unavailable — defaulted",
+                )
+                for f in schema.output_fields
+            ]
+
         parsed = _extract_json(response.content)
 
         # Validate and build OutputClassification objects
@@ -378,7 +429,9 @@ class LLMChain:
 
         return classifications
 
-    # ── Step 2: Dependency Graph Builder ─────────────────────────────
+    # ── Step 2: Dependency Graph Builder (chunked) ────────────────────
+
+    _STEP2_OUTPUT_CHUNK_SIZE = 20  # max final outputs per LLM call
 
     def _step2_build_dependencies(
         self,
@@ -386,8 +439,9 @@ class LLMChain:
         schema: RaterSchema,
         classifications: list[OutputClassification],
     ) -> dict[str, DependencyInfo]:
-        """Build dependency graph for final outputs."""
+        """Build dependency graph for final outputs, chunked to avoid token exhaustion."""
         from langchain_core.messages import HumanMessage, SystemMessage
+        from app.services.llm_analyzer import LLM_AVAILABLE, call_llm_with_retry
 
         final_outputs = [c for c in classifications if c.category == "final"]
         if not final_outputs:
@@ -397,11 +451,7 @@ class LLMChain:
                 for f in schema.output_fields
             ]
 
-        final_outputs_json = json.dumps([
-            {"name": fo.name, "cell_ref": fo.cell_ref, "sheet": fo.sheet}
-            for fo in final_outputs
-        ], indent=2)
-
+        # Shared context (sent with every chunk)
         formula_json = json.dumps([
             {
                 "output_name": fm.output_name,
@@ -417,42 +467,105 @@ class LLMChain:
             for f in schema.input_fields
         ], indent=2)
 
-        user_prompt = _STEP2_USER.format(
-            rater_name=schema.rater_name,
-            final_outputs_json=final_outputs_json,
-            formula_json=formula_json,
-            inputs_json=inputs_json,
-        )
-
-        messages = [
-            SystemMessage(content=_STEP2_SYSTEM),
-            HumanMessage(content=user_prompt),
-        ]
-
-        logger.info("Chain Step 2: calling LLM to build dependency graph for %d outputs…", len(final_outputs))
-        response = llm.invoke(messages)
-        parsed = _extract_json(response.content)
-
         # Validate: only keep fields that actually exist in schema
         known_input_names = {f.name for f in schema.input_fields}
         known_output_names = {f.name for f in schema.output_fields}
 
-        dep_graph: dict[str, DependencyInfo] = {}
-        for output_name, info in parsed.get("dependency_graph", {}).items():
-            if output_name not in known_output_names:
-                continue
-            # Filter dependency lists to known fields only
-            direct = [d for d in info.get("direct_dependencies", [])
-                      if d in known_input_names or d in known_output_names]
-            all_inputs = [d for d in info.get("all_input_dependencies", [])
-                         if d in known_input_names]
-            chain = info.get("formula_chain", [])
+        # Chunk the final_outputs list
+        chunk_size = self._STEP2_OUTPUT_CHUNK_SIZE
+        output_batches = [
+            final_outputs[i : i + chunk_size]
+            for i in range(0, len(final_outputs), chunk_size)
+        ]
 
-            dep_graph[output_name] = DependencyInfo(
-                direct_dependencies=direct,
-                all_input_dependencies=all_inputs,
-                formula_chain=chain[:20],  # cap chain length
+        logger.info(
+            "Chain Step 2: building dependency graph for %d outputs in %d chunk(s)…",
+            len(final_outputs), len(output_batches),
+        )
+
+        dep_graph: dict[str, DependencyInfo] = {}
+
+        for batch_idx, batch in enumerate(output_batches):
+            # ── Check global flag before each chunk ──────────────────
+            if not LLM_AVAILABLE:
+                logger.warning(
+                    "Step 2: LLM disabled mid-processing after chunk %d — stopping",
+                    batch_idx,
+                )
+                break
+
+            final_outputs_json = json.dumps([
+                {"name": fo.name, "cell_ref": fo.cell_ref, "sheet": fo.sheet}
+                for fo in batch
+            ], indent=2)
+
+            user_prompt = _STEP2_USER.format(
+                rater_name=schema.rater_name,
+                final_outputs_json=final_outputs_json,
+                formula_json=formula_json,
+                inputs_json=inputs_json,
             )
+
+            prompt_chars = len(user_prompt)
+            logger.info(
+                "Step 2 chunk %d/%d: %d outputs, %d chars",
+                batch_idx + 1, len(output_batches), len(batch), prompt_chars,
+            )
+
+            messages = [
+                SystemMessage(content=_STEP2_SYSTEM),
+                HumanMessage(content=user_prompt),
+            ]
+
+            try:
+                response = call_llm_with_retry(llm, messages)
+                if response is None:
+                    logger.warning(
+                        "Step 2 chunk %d/%d: LLM returned None — skipping",
+                        batch_idx + 1, len(output_batches),
+                    )
+                    continue
+                parsed = _extract_json(response.content)
+            except Exception as e:
+                logger.warning(
+                    "Step 2 chunk %d/%d failed: %s — continuing",
+                    batch_idx + 1, len(output_batches), e,
+                )
+                continue
+
+            # Merge this chunk's results into the aggregate graph
+            for output_name, info in parsed.get("dependency_graph", {}).items():
+                if output_name not in known_output_names:
+                    continue
+                # Filter dependency lists to known fields only
+                direct = [d for d in info.get("direct_dependencies", [])
+                          if d in known_input_names or d in known_output_names]
+                all_inputs = [d for d in info.get("all_input_dependencies", [])
+                              if d in known_input_names]
+                chain = info.get("formula_chain", [])
+
+                if output_name in dep_graph:
+                    # Merge: union dependencies
+                    existing = dep_graph[output_name]
+                    existing_direct = set(existing.direct_dependencies)
+                    existing_all = set(existing.all_input_dependencies)
+                    for d in direct:
+                        if d not in existing_direct:
+                            existing.direct_dependencies.append(d)
+                            existing_direct.add(d)
+                    for d in all_inputs:
+                        if d not in existing_all:
+                            existing.all_input_dependencies.append(d)
+                            existing_all.add(d)
+                    # Keep the longer formula chain
+                    if len(chain) > len(existing.formula_chain):
+                        existing.formula_chain = chain[:20]
+                else:
+                    dep_graph[output_name] = DependencyInfo(
+                        direct_dependencies=direct,
+                        all_input_dependencies=all_inputs,
+                        formula_chain=chain[:20],  # cap chain length
+                    )
 
         return dep_graph
 
@@ -466,6 +579,12 @@ class LLMChain:
     ) -> list[FormulaTranslation]:
         """Translate unsupported Excel formulas to Python expressions."""
         from langchain_core.messages import HumanMessage, SystemMessage
+        from app.services.llm_analyzer import LLM_AVAILABLE, call_llm_with_retry
+
+        # ── Guard: check global flag ─────────────────────────────────
+        if not LLM_AVAILABLE:
+            logger.info("Step 3: skipped — LLM disabled due to quota exhaustion")
+            return []
 
         # Identify formulas that might need translation
         # (those containing OFFSET, INDIRECT, complex nested functions)
@@ -534,7 +653,12 @@ class LLMChain:
             "Chain Step 3: calling LLM to translate %d unsupported formulas…",
             len(formulas_to_translate),
         )
-        response = llm.invoke(messages)
+
+        response = call_llm_with_retry(llm, messages)
+        if response is None:
+            logger.warning("Chain Step 3: LLM call returned None — skipping translations")
+            return []
+
         parsed = _extract_json(response.content)
 
         from app.config import FORMULA_TRANSLATION_MIN_CONFIDENCE

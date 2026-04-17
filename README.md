@@ -200,7 +200,7 @@ Environment variables (`.env` in `backend/`):
 ```env
 LLM_PROVIDER=google
 LLM_API_KEY=your-api-key
-LLM_MODEL_GOOGLE=gemini-2.0-flash
+LLM_MODEL_GOOGLE=gemini-3.1-pro-preview
 LLM_ENABLED=true
 CHAIN_ENABLED=true
 ```

@@ -510,7 +510,7 @@ back to the LLM-translated Python expression executed by `FormulaRuntime`:
 ```
 langchain-core>=0.3              # Structured output, prompt templates
 # Pick ONE (or both) LLM providers:
-langchain-google-genai>=2.1      # Google Gemini (gemini-2.0-flash — default, fast & cheap)
+langchain-google-genai>=2.1      # Google Gemini (gemini-3.1-pro-preview — default, fast & cheap)
 langchain-openai>=0.2            # OpenAI (gpt-4o-mini — fallback option)
 ```
 

@@ -84,13 +84,45 @@ async def upload_rater(file: UploadFile = File(...)):
         except Exception as exc:
             logger.warning("Background model pre-load failed for %s: %s", rater_id, exc, exc_info=True)
 
+        # ── LLM enrichment (guarded by global availability flag) ─────
+        llm_enriched = False
         try:
-            generator.run_llm_enrichment(schema, wb_path)
-            # Re-save schema with LLM enrichments
-            store.save_schema(rater_id, schema)
-            logger.info("Background LLM enrichment done for rater %s", rater_id)
+            from app.services.llm_analyzer import LLM_AVAILABLE
+            if not LLM_AVAILABLE:
+                logger.info(
+                    "Skipping LLM enrichment for %s — LLM globally disabled due to quota",
+                    rater_id,
+                )
+            else:
+                generator.run_llm_enrichment(schema, wb_path)
+                # Re-check: did LLM actually succeed? (llm_analysis will be set)
+                llm_enriched = (
+                    schema.llm_analysis is not None
+                    and schema.llm_analysis.analyzed
+                )
         except Exception as exc:
             logger.warning("Background LLM enrichment failed for %s: %s", rater_id, exc)
+
+        # ── ALWAYS save schema + set terminal status ─────────────────
+        try:
+            store.save_schema(rater_id, schema)
+            status = "ready" if llm_enriched else "ready_with_heuristics"
+            # Update metadata with terminal status
+            meta_path = store.base_dir / rater_id / "metadata.json"
+            if meta_path.exists():
+                import json as _json
+                meta = _json.loads(meta_path.read_text(encoding="utf-8"))
+                meta["status"] = status
+                meta_path.write_text(_json.dumps(meta, indent=2), encoding="utf-8")
+            logger.info(
+                "Background work complete for rater %s — status: %s",
+                rater_id, status,
+            )
+        except Exception as exc:
+            logger.error(
+                "CRITICAL: Failed to save final schema for %s: %s",
+                rater_id, exc,
+            )
 
     threading.Thread(target=_background_work, daemon=True).start()
 
