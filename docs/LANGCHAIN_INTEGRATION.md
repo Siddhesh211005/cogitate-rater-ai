@@ -3,11 +3,11 @@
 > **Purpose**: Full design document for integrating LangChain into the Cogitate Rater Engine.  
 > Covers the proposed data flow, architecture, guardrails, benefits, and honest risks.
 >
-> **Revision 2 — Parse-Time-Only Approach**: LangChain is used **only at upload
-> time** to extract accurate formulas, logic, and input fields. After that, all
+> **Architecture Strategy — Parse-Time-Only Approach**: LangChain is used **only at upload
+> time** to extract accurate formulas, logic, and input fields. After that, all 
 > runtime calculation and dynamic input/output handling uses plain deterministic
 > API calls with zero LLM involvement.
-**Implementation status (March 2026)**: Both LLM layers are fully implemented
+**Implementation Summary**: Both LLM layers are fully integrated
 and merged. Layer 1 (`llm_analyzer.py`) runs field classification. Layer 2
 (`llm_chain.py`) runs the 3-step chain: output classification → dependency
 graph → formula translation. Both run in a background thread after upload.
@@ -15,7 +15,7 @@ Runtime execution of translated formulas uses `formula_runtime.py` (AST-safe,
 no `eval`/`exec`).
 ---
 
-## 1. Current System Flow (BEFORE LangChain)
+## 1. Heuristic Parsing System Flow
 
 ```
 Excel Upload
@@ -46,12 +46,12 @@ CalculationEngine (formulas lib)     ← Deterministic Excel formula eval
 Premium Outputs
 ```
 
-### What works well today:
+### What heuristic extraction does well:
 - **Deterministic extraction**: Regex + openpyxl reliably finds named ranges, data validations
 - **Formula-based calculation**: The `formulas` library evaluates actual Excel formulas — no guessing
 - **Impact analysis**: Formula dependency graph + heuristic keywords mark non-impacting fields
 
-### What's limited today:
+### Where heuristic extraction is limited:
 - **Field classification is regex-only**: Keywords like "address", "phone" are hardcoded in
   `_INFO_NAME_KEYWORDS`. If a new rater uses different naming, fields get misclassified.
 - **Sheet role detection is keyword-only**: `_detect_sheet_role()` checks for words like "input",
@@ -65,7 +65,7 @@ Premium Outputs
 
 ---
 
-## 2. Revised Approach — LLM at Parse-Time Only
+## 2. LLM-Enhanced Approach — Parse-Time Only
 
 ### Core Insight
 
@@ -425,30 +425,30 @@ Because the LLM produced a higher-quality schema at upload time, the
 existing runtime systems automatically work better:
 
 ### 7.1 Better `impacts_output` Flags
-- **Before**: Heuristic keyword matching misses edge cases. A field named
+- **Heuristic-only**: Heuristic keyword matching misses edge cases. A field named
   "Premium_Frequency" might be marked `impacts_output=False` because
   "frequency" isn't in the keyword list.
-- **After**: LLM traces formula refs and sees that `Premium_Frequency`
+- **LLM-enhanced**: LLM traces formula refs and sees that `Premium_Frequency`
   feeds into cell E48 which feeds into `Final_Premium`. Correctly marked `True`.
 - **Runtime benefit**: Form shows the right fields. Zero extra cost.
 
 ### 7.2 Better Field Groups
-- **Before**: `_enrich_groups()` uses keyword matching. "Falcon Score"
+- **Heuristic-only**: `_enrich_groups()` uses keyword matching. "Falcon Score"
   → "Layer Structure" (because "falcon" matches). Might be wrong.
-- **After**: LLM sees this field feeds into a credit/debit modifier
+- **LLM-enhanced**: LLM sees this field feeds into a credit/debit modifier
   formula. Groups it under "Risk Modifiers" with confidence 0.92.
 - **Runtime benefit**: Better organized UI. Zero extra cost.
 
 ### 7.3 Better Boundary Conditions
-- **Before**: Hardcoded dict: `"Age": (18, 80)`. Doesn't adapt to raters
+- **Heuristic-only**: Hardcoded dict: `"Age": (18, 80)`. Doesn't adapt to raters
   with different age ranges.
-- **After**: LLM reads the lookup table and sees the rate table covers
+- **LLM-enhanced**: LLM reads the lookup table and sees the rate table covers
   ages 25-70. Sets `min=25, max=70`.
 - **Runtime benefit**: Better form validation. Zero extra cost.
 
 ### 7.4 Dependency Graph for Sensitivity
-- **Before**: Shallow regex finds same-sheet refs only.
-- **After**: LLM traces full chain: `Territory → VLOOKUP → E45 → E50`.
+- **Heuristic-only**: Shallow regex finds same-sheet refs only.
+- **LLM-enhanced**: LLM traces full chain: `Territory → VLOOKUP → E45 → E50`.
   Stored as `premium_logic_summary` in schema JSON.
 - **Runtime benefit**: Frontend can show "this field affects premium"
   tooltips. Sensitivity analysis can use the graph. Zero LLM cost.

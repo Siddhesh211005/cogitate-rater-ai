@@ -1,4 +1,4 @@
-# Canonical JSON Schema Specification — V3
+# Canonical JSON Schema Specification
 
 > **Purpose**: Defines the exact JSON structure that bridges the Excel parser (backend)  
 > to the Dynamic Form (frontend). This is the API contract.

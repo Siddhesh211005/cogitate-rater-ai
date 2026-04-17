@@ -1,6 +1,6 @@
-# Architecture Document — V3
+# Architecture Document
 
-> **Purpose**: Complete architecture reference for the Cogitate Rater Engine V3.
+> **Purpose**: Complete architecture reference for the Cogitate Rater Engine.
 
 ---
 
@@ -277,7 +277,7 @@ Same as `/api/calculate` with empty inputs. Used to populate initial premium on 
 
 ---
 
-## 7. Component Architecture (Frontend V3)
+## 7. Component Architecture (Frontend)
 
 ### 7.1 Route Layout
 ```
@@ -372,78 +372,31 @@ See `docs/LANGCHAIN_INTEGRATION.md` for the full design.
 
 ---
 
-## 11. Implementation Status (V3)
+## 11. Component Details
 
-| File | Status | V3 Change |
+| Component | Status | Responsibility |
 |------|--------|-----------|
-| `backend/app/main.py` | ✅ | Added startup model pre-loading |
-| `backend/app/models/schemas.py` | ✅ | Added `duplicate: bool` to `UploadResponse` |
-| `backend/app/services/rater_store.py` | ✅ | Added `find_by_filename()` |
-| `backend/app/routers/upload.py` | ✅ | Added duplicate detection check |
-| `frontend/src/App.tsx` | ✅ | Replaced tab system with React Router (5 routes) |
-| `frontend/src/index.css` | ✅ | Splash animations (fadeInUp, shimmer gradient) |
-| `frontend/src/types.ts` | ✅ | Added `duplicate?` to `UploadResponse` |
-| `frontend/src/components/SplashScreen.tsx` | ✅ | New — animated welcome + pathway selection |
-| `frontend/src/components/Layout.tsx` | ✅ | New — shared header/footer (admin/client modes) |
-| `frontend/src/components/AdminDashboard.tsx` | ✅ | New — upload + persistent rater list + delete |
-| `frontend/src/components/AdminRaterWorkspace.tsx` | ✅ | New — admin rater view |
-| `frontend/src/components/ClientDashboard.tsx` | ✅ | New — auto-refresh rater list |
-| `frontend/src/components/ClientRaterWorkspace.tsx` | ✅ | New — form + ⚙ field toggle |
-| All other files | ✅ | Unchanged from V2 |
+| `backend/app/main.py` | ✅ | Fast API entry point & model pre-loading |
+| `backend/app/config.py` | ✅ | Global configuration and environment variables |
+| `backend/app/models/schemas.py` | ✅ | Core Pydantic definitions (inc. upload responses) |
+| `backend/app/routers/upload.py` | ✅ | Handles upload routes & duplicate detection |
+| `backend/app/routers/calculate.py` | ✅ | Handles premium calculation and defaults endpoints |
+| `backend/app/routers/schema.py` | ✅ | Handles schema retrieval endpoints |
+| `backend/app/services/rater_store.py` | ✅ | Persists logic and manages `find_by_filename()` |
+| `backend/app/services/excel_parser.py` | ✅ | 2-phase Excel heuristic extraction |
+| `backend/app/services/calculation_engine.py` | ✅ | 5-stage deterministic calculation pipeline |
+| `backend/app/services/schema_generator.py` | ✅ | Schema enrichment & LLM result merging |
+| `backend/app/services/llm_analyzer.py` | ✅ | Upload-time field classification |
+| `backend/app/services/llm_chain.py` | ✅ | 3-step upload-time logic parsing chain |
+| `backend/app/services/formula_runtime.py` | ✅ | AST-safe Python executor for LLM mapped formulas |
+| `backend/app/services/guardrails.py` | ✅ | Input/output structural validation for LLM |
+| `frontend/src/App.tsx` | ✅ | Route registry and layout rendering (5 routes) |
+| `frontend/src/index.css` | ✅ | Tailwind imports and splash animations |
+| `frontend/src/types.ts` | ✅ | Global Typescript interfaces |
+| `frontend/src/components/SplashScreen.tsx` | ✅ | Animated welcome + pathway selection |
+| `frontend/src/components/Layout.tsx` | ✅ | Shared header (admin/client styling) |
+| `frontend/src/components/AdminDashboard.tsx` | ✅ | UI for rater uploads + deletion list |
+| `frontend/src/components/AdminRaterWorkspace.tsx` | ✅ | Logic and form for administrative control |
+| `frontend/src/components/ClientDashboard.tsx` | ✅ | Auto-refreshing directory list |
+| `frontend/src/components/ClientRaterWorkspace.tsx` | ✅ | Dynamic form with hidden field options |
 
-
-- Raters are permanent until explicitly deleted via `DELETE /api/raters/{id}`
-- Server startup pre-loads all persisted models in a background thread
-- `find_by_filename()` enables duplicate detection without scanning full schemas
-- No database required — pure file system
-
----
-
-## 9. LLM Integration (Upload-Time Only)
-
-No LLM calls at runtime. Both layers run once per rater in a background thread after upload.
-
-### Layer 1 — `llm_analyzer.py`
-- Classifies inputs: rating-relevant vs informational
-- Suggests semantic field groupings
-- Traces formula dependency chains
-
-### Layer 2 — `llm_chain.py` (3-step chain, if `CHAIN_ENABLED=true`)
-- **Step 1**: Classify outputs as final / intermediate / display
-- **Step 2**: Build input→output dependency graph
-- **Step 3**: Translate unsupported formulas (OFFSET+MATCH) to validated Python expressions
-
-Results saved to `calculation_metadata.json`. Used at runtime only by `formula_runtime.py` as a Stage 4 fallback.
-
-See `docs/LANGCHAIN_INTEGRATION.md` for the full design.
-
----
-
-## 10. Guardrails & Constraints
-
-- **Strict retrieval-only**: All rates/factors come from the uploaded Excel — no hardcoded data
-- **LLM is optional**: `LLM_ENABLED=false` → pure heuristic extraction, full functionality
-- **Calculation accuracy**: 5-stage pipeline with explicit fallback logging; never silently wrong
-- **Duplicate detection**: Re-uploading same filename → redirect to existing rater (no duplicate storage)
-- **No auth boundary**: Admin/Client is a UI pathway choice, not a security control
-
----
-
-## 11. Implementation Status (V3)
-
-| File | Status | V3 Change |
-|------|--------|-----------|
-| `backend/app/main.py` | ✅ | Added startup model pre-loading |
-| `backend/app/models/schemas.py` | ✅ | Added `duplicate: bool` to `UploadResponse` |
-| `backend/app/services/rater_store.py` | ✅ | Added `find_by_filename()` |
-| `backend/app/routers/upload.py` | ✅ | Added duplicate detection check |
-| `frontend/src/App.tsx` | ✅ | Replaced tab system with React Router (5 routes) |
-| `frontend/src/index.css` | ✅ | Splash animations (fadeInUp, shimmer gradient) |
-| `frontend/src/types.ts` | ✅ | Added `duplicate?` to `UploadResponse` |
-| `frontend/src/components/SplashScreen.tsx` | ✅ | New — animated welcome + pathway selection |
-| `frontend/src/components/Layout.tsx` | ✅ | New — shared header/footer (admin/client modes) |
-| `frontend/src/components/AdminDashboard.tsx` | ✅ | New — upload + persistent rater list + delete |
-| `frontend/src/components/AdminRaterWorkspace.tsx` | ✅ | New — admin rater view |
-| `frontend/src/components/ClientDashboard.tsx` | ✅ | New — auto-refresh rater list |
-| `frontend/src/components/ClientRaterWorkspace.tsx` | ✅ | New — form + ⚙ field toggle |
-| All other files | ✅ | Unchanged from V2 |

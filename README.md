@@ -1,12 +1,11 @@
-# Cogitate Rater Engine v3
+# Cogitate Rater Engine
 
 > A configuration-driven system that accepts **any Excel-based insurance rater workbook**,
 > automatically parses its structure, and generates a dynamic web form for premium calculation.
-> **V3** adds persistent rater storage, dual Admin/Client pathways, and a professional splash screen.
 
 ---
 
-## What's New in V3
+## Key Features
 
 - **🏠 Splash Screen** — Animated "Welcome to Cogitate Rater AI" with orange+blue gradient, followed by Admin/Client pathway selection
 - **🛠️ Admin Pathway** — Upload, manage, and delete rater workbooks. Persistent storage — raters survive server restarts. Duplicate upload detection (redirects to existing rater)
