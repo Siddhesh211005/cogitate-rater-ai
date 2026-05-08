@@ -48,11 +48,12 @@ app.add_middleware(
 )
 
 # ── Routers ───────────────────────────────────────────────────────────────
-from app.routers import upload, schema, calculate  # noqa: E402
+from app.routers import upload, schema, calculate, validate  # noqa: E402
 
 app.include_router(upload.router, prefix="/api")
 app.include_router(schema.router, prefix="/api")
 app.include_router(calculate.router, prefix="/api")
+app.include_router(validate.router, prefix="/api")
 
 
 @app.get("/health")

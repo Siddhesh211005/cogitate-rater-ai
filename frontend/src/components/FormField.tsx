@@ -4,9 +4,10 @@ interface Props {
   field: RaterField;
   value: unknown;
   onChange: (name: string, value: unknown) => void;
+  error?: string;
 }
 
-export default function FormField({ field, value, onChange }: Props) {
+export default function FormField({ field, value, onChange, error }: Props) {
   const id = `field-${field.name}`;
   const strVal = value == null ? "" : String(value);
 
@@ -110,6 +111,11 @@ export default function FormField({ field, value, onChange }: Props) {
           {field.validation.min_value != null &&
             field.validation.max_value != null &&
             `Range: ${field.validation.min_value.toLocaleString()} – ${field.validation.max_value.toLocaleString()}`}
+        </div>
+      )}
+      {error && (
+        <div className="mt-1 text-xs text-red-600">
+          {error}
         </div>
       )}
     </div>

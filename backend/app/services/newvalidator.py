@@ -1,5 +1,14 @@
-
 from __future__ import annotations
+from app.services.validation.input.input_validator import validate_inputs
+from app.services.validation.input.cross_field_validator import validate_cross_fields
+from app.services.validation.rules.rule_engine import run_business_rules
+from app.services.validation.compliance.compliance_engine import check_compliance
+from app.services.validation.explainability.explainability_engine import generate_explanation
+from app.services.validation.profiling.data_profiling import profile_data
+from app.services.validation.profiling.schema_drift import detect_schema_drift
+from app.services.validation.comparison.rater_comparator import compare_raters
+from app.services.validation.scoring.severity_classifier import classify_issues
+from app.services.validation.scoring.scoring_engine import compute_risk_score
 
 import io
 import re
@@ -127,6 +136,25 @@ def enterprise_validate(inputs, file_content, schema=None):
 
     wb.close()
 
+    input_validation = validate_inputs(inputs, schema)
+    cross_validation = validate_cross_fields(inputs)
+    rules = run_business_rules(inputs)
+    compliance = check_compliance(inputs)
+    explanation = generate_explanation(inputs, formulas)
+    profiling = profile_data(inputs)
+    schema_drift = detect_schema_drift(schema)
+    comparison = compare_raters({}, [])
+
+    all_issues = []
+    all_issues += input_validation.get("errors", [])
+    all_issues += cross_validation.get("issues", [])
+    all_issues += compliance.get("compliance_issues", [])
+    severity = classify_issues(all_issues)
+    risk = compute_risk_score({
+        "errors": severity.get("critical", []),
+        "warnings": severity.get("warnings", [])
+    })
+
     # ======================================================
     # PREMIUM DRIVER ANALYSIS
     # ======================================================
@@ -198,6 +226,17 @@ def enterprise_validate(inputs, file_content, schema=None):
             "status": "NOT_DYNAMIC",
             "message": "Premium is calculated using default Excel inputs only."
         },
+
+        "input_validation": input_validation,
+        "cross_field_validation": cross_validation,
+        "business_rules": rules,
+        "compliance": compliance,
+        "explainability": explanation,
+        "data_profiling": profiling,
+        "schema_drift": schema_drift,
+        "comparison": comparison,
+        "severity": severity,
+        "risk_score": risk,
 
         "rater_quality_score": {
             "overall_score": score

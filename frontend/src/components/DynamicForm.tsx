@@ -1,7 +1,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { CalculationResult, RaterField, RaterSchema } from "../types";
-import { calculate, calculateDefaults } from "../api";
+import { calculate, calculateDefaults, validateInputs } from "../api";
 import FormField from "./FormField";
 import PremiumResults from "./PremiumResults";
 
@@ -20,6 +20,7 @@ export default function DynamicForm({ raterId, schema }: Props) {
   const [result, setResult] = useState<CalculationResult | null>(null);
   const [calculating, setCalculating] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [validationErrors, setValidationErrors] = useState<Record<string, string>>({});
 
   const debounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const abortRef = useRef<AbortController | null>(null);
@@ -37,6 +38,103 @@ export default function DynamicForm({ raterId, schema }: Props) {
     });
     return Array.from(map.entries());
   }, [ratingFields]);
+
+  // Client-side validation function
+  const validateField = useCallback((field: RaterField, value: unknown): string | null => {
+    if (field.validation?.required && (value === "" || value === null || value === undefined)) {
+      return `${field.label} is required`;
+    }
+
+    if (value !== "" && value !== null && value !== undefined) {
+      if (field.field_type === "number") {
+        const num = Number(value);
+        if (isNaN(num)) return `${field.label} must be a valid number`;
+
+        if (field.validation?.min_value !== null && field.validation?.min_value !== undefined && num < field.validation.min_value) {
+          return `${field.label} must be at least ${field.validation.min_value}`;
+        }
+        if (field.validation?.max_value !== null && field.validation?.max_value !== undefined && num > field.validation.max_value) {
+          return `${field.label} must be at most ${field.validation.max_value}`;
+        }
+      }
+
+      if (field.field_type === "select" && field.options.length > 0) {
+        const validValues = field.options.map(opt => String(opt.value));
+        if (!validValues.includes(String(value))) {
+          return `${field.label} must be one of the available options`;
+        }
+      }
+
+      if (field.validation?.pattern && typeof value === "string") {
+        const regex = new RegExp(field.validation.pattern);
+        if (!regex.test(value)) {
+          return `${field.label} format is invalid`;
+        }
+      }
+    }
+
+    return null;
+  }, []);
+
+  const doCalculate = useCallback(
+    (vals: Record<string, unknown>) => {
+
+      abortRef.current?.abort();
+      const controller = new AbortController();
+      abortRef.current = controller;
+
+      setCalculating(true);
+
+      Promise.all([
+        calculate({ rater_id: raterId, inputs: vals }, controller.signal),
+        validateInputs({ rater_id: raterId, inputs: vals }, controller.signal),
+      ])
+        .then(([calcResult, validateResult]) => {
+          if (!controller.signal.aborted) {
+            calcResult.validation = {
+              ...calcResult.validation,
+              ...validateResult.validation,
+            };
+            setResult(calcResult);
+            setError(null);
+          }
+        })
+        .catch((e) => {
+          if (!controller.signal.aborted) {
+            setError(e.message);
+          }
+        })
+        .finally(() => {
+          if (!controller.signal.aborted) setCalculating(false);
+        });
+
+    },
+    [raterId]
+  );
+
+  const handleFieldChange = useCallback((name: string, value: unknown) => {
+    setValues(prev => {
+      const next = { ...prev, [name]: value };
+
+      // Validate single field
+      const field = ratingFields.find(f => f.name === name);
+      if (field) {
+        const error = validateField(field, value);
+        setValidationErrors(prevErrors => ({
+          ...prevErrors,
+          [name]: error || ""
+        }));
+      }
+
+      // Debounce calculation
+      if (debounceRef.current) clearTimeout(debounceRef.current);
+      debounceRef.current = setTimeout(() => {
+        doCalculate(next);
+      }, 500);
+
+      return next;
+    });
+  }, [ratingFields, validateField, doCalculate]);
 
   useEffect(() => {
     const defaults: Record<string, unknown> = {};
@@ -70,52 +168,6 @@ export default function DynamicForm({ raterId, schema }: Props) {
 
   }, [raterId, schema]);
 
-  const doCalculate = useCallback(
-    (vals: Record<string, unknown>) => {
-
-      abortRef.current?.abort();
-      const controller = new AbortController();
-      abortRef.current = controller;
-
-      setCalculating(true);
-
-      calculate({ rater_id: raterId, inputs: vals }, controller.signal)
-        .then((r) => {
-          if (!controller.signal.aborted) {
-            setResult(r);
-            setError(null);
-          }
-        })
-        .catch((e) => {
-          if (!controller.signal.aborted) {
-            setError(e.message);
-          }
-        })
-        .finally(() => {
-          if (!controller.signal.aborted) setCalculating(false);
-        });
-
-    },
-    [raterId]
-  );
-
-  const handleChange = useCallback(
-    (name: string, value: unknown) => {
-      setValues((prev) => {
-        const next = { ...prev, [name]: value };
-
-        if (debounceRef.current) clearTimeout(debounceRef.current);
-
-        debounceRef.current = setTimeout(() => {
-          doCalculate(next);
-        }, 500);
-
-        return next;
-      });
-    },
-    [doCalculate]
-  );
-
   const handleCalculateNow = () => doCalculate(values);
 
   return (
@@ -136,7 +188,8 @@ export default function DynamicForm({ raterId, schema }: Props) {
                   key={f.name}
                   field={f}
                   value={values[f.name]}
-                  onChange={handleChange}
+                  onChange={handleFieldChange}
+                  error={validationErrors[f.name]}
                 />
               ))}
             </div>

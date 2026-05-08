@@ -112,6 +112,19 @@ export async function calculateDefaults(
   return handleResponse<CalculationResult>(res);
 }
 
+export async function validateInputs(
+  req: CalculationRequest,
+  signal?: AbortSignal,
+): Promise<any> {
+  const res = await fetchWithRetry(`${BASE}/validate`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(req),
+    signal,
+  });
+  return handleResponse<any>(res);
+}
+
 /** Delete a rater. */
 export async function deleteRater(raterId: string): Promise<void> {
   const res = await fetchWithRetry(`${BASE}/raters/${raterId}`, { method: "DELETE" });
